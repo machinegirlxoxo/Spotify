@@ -3966,7 +3966,7 @@ index c30bf53..9eb6c1a 100644
    }
  }
 diff --git a/lib/ui/widgets/songinfo_bottom_sheet.dart b/lib/ui/widgets/songinfo_bottom_sheet.dart
-index 2d653ea..9608c6d 100644
+index 2d653ea..d1a25b1 100644
 --- a/lib/ui/widgets/songinfo_bottom_sheet.dart
 +++ b/lib/ui/widgets/songinfo_bottom_sheet.dart
 @@ -1,5 +1,6 @@
@@ -3976,10 +3976,268 @@ index 2d653ea..9608c6d 100644
  import 'package:get/get.dart';
  import 'package:hive/hive.dart';
  import 'package:ionicons/ionicons.dart';
-@@ -245,33 +246,21 @@ class SongInfoBottomSheet extends StatelessWidget {
-                     )
-                   : const SizedBox.shrink(),
-             ),
+@@ -10,6 +11,7 @@ import '../../services/downloader.dart';
+ import '../screens/Playlist/playlist_screen_controller.dart';
+ import '../screens/Settings/settings_screen_controller.dart';
+ import '/utils/helper.dart';
++import '/services/music_service.dart';
+ import '/services/piped_service.dart';
+ import '/ui/widgets/sleep_timer_bottom_sheet.dart';
+ import '/ui/player/player_controller.dart';
+@@ -19,7 +21,6 @@ import '/ui/widgets/snackbar.dart';
+ import '../../models/media_Item_builder.dart';
+ import '../../models/playlist.dart';
+ import '../navigator.dart';
+-import 'song_download_btn.dart';
+ import 'image_widget.dart';
+ import 'song_info_dialog.dart';
+ 
+@@ -39,247 +40,134 @@ class SongInfoBottomSheet extends StatelessWidget {
+     final songInfoController =
+         Get.put(SongInfoController(song, calledFromPlayer));
+     final playerController = Get.find<PlayerController>();
+-    return Padding(
+-      padding: EdgeInsets.only(bottom: Get.mediaQuery.padding.bottom),
+-      child: SingleChildScrollView(
+-        child: Column(
+-          mainAxisSize: MainAxisSize.min,
+-          children: [
+-            ListTile(
+-              contentPadding:
+-                  const EdgeInsets.only(left: 15, top: 7, right: 10, bottom: 0),
+-              leading: ImageWidget(
+-                song: song,
+-                size: 50,
+-              ),
+-              title: Text(
+-                song.title,
+-                maxLines: 1,
+-              ),
+-              subtitle: Text(song.artist!),
+-              trailing: SizedBox(
+-                width: 110,
+-                child: Row(
+-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+-                  children: [
+-                    calledFromPlayer
+-                        ? IconButton(
+-                            onPressed: () => showDialog(
+-                                  context: context,
+-                                  builder: (context) => SongInfoDialog(
+-                                    song: song,
+-                                  ),
+-                                ),
+-                            icon: Icon(
+-                              Icons.info,
+-                              color: Theme.of(context)
+-                                  .textTheme
+-                                  .titleMedium!
+-                                  .color,
+-                            ))
+-                        : IconButton(
+-                            onPressed: songInfoController.toggleFav,
+-                            icon: Obx(() => Icon(
+-                                  songInfoController.isCurrentSongFav.isFalse
+-                                      ? Icons.favorite_border
+-                                      : Icons.favorite,
+-                                  color: Theme.of(context)
+-                                      .textTheme
+-                                      .titleMedium!
+-                                      .color,
+-                                ))),
+-                    SongDownloadButton(
+-                      song_: song,
+-                      isDownloadingDoneCallback:
+-                          songInfoController.setDownloadStatus,
+-                    )
+-                  ],
+-                ),
++    final artists = song.extras?['artists'] as List? ?? [];
++    final subtitle =
++        artists.isNotEmpty ? '${artists.first['name']}' : song.artist ?? '';
++    final inPlayerOrQueue = calledFromPlayer || calledFromQueue;
++    final canRemove = playlist != null &&
++        (playlist!.isPipedPlaylist ||
++            (!playlist!.isCloudPlaylist && playlist!.playlistId != "LIBRP"));
++
++    return Material(
++      color: const Color(0xFF1F1F1F),
++      borderRadius: const BorderRadius.vertical(top: Radius.circular(10)),
++      clipBehavior: Clip.antiAlias,
++      child: Padding(
++        padding: EdgeInsets.only(bottom: Get.mediaQuery.padding.bottom),
++        child: SingleChildScrollView(
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            children: [
++              const _DragHandle(),
++              ListTile(
++                contentPadding:
++                    const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
++                leading: ImageWidget(song: song, size: 50),
++                title: Text(song.title,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: const TextStyle(color: Colors.white, fontSize: 16)),
++                subtitle: Text(subtitle,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: const TextStyle(color: Colors.white60)),
+               ),
+-            ),
+-            const Divider(),
+-            ListTile(
+-              visualDensity: const VisualDensity(vertical: -1),
+-              leading: const Icon(Icons.sensors),
+-              title: Text("startRadio".tr),
+-              onTap: () {
+-                Navigator.of(context).pop();
+-                playerController.startRadio(song);
+-              },
+-            ),
+-            (calledFromPlayer || calledFromQueue)
+-                ? const SizedBox.shrink()
+-                : ListTile(
+-                    visualDensity: const VisualDensity(vertical: -1),
+-                    leading: const Icon(Icons.playlist_play),
+-                    title: Text("playNext".tr),
+-                    onTap: () {
+-                      Navigator.of(context).pop();
+-                      playerController.playNext(song);
+-                      ScaffoldMessenger.of(context).showSnackBar(snackbar(
+-                          context, "${"playnextMsg".tr} ${song.title}",
+-                          size: SanckBarSize.BIG));
+-                    },
+-                  ),
+-            ListTile(
+-              visualDensity: const VisualDensity(vertical: -1),
+-              leading: const Icon(Icons.playlist_add),
+-              title: Text("addToPlaylist".tr),
+-              onTap: () {
++              const Divider(height: 1, color: Colors.white24),
++              _row(Icons.share_outlined, "Share", () {
++                Share.share("https://youtube.com/watch?v=${song.id}");
++              }),
++              _row(Icons.add_circle_outline, "Add to playlist", () {
+                 Navigator.of(context).pop();
+                 showDialog(
+                   context: context,
+                   builder: (context) => AddToPlaylist([song]),
+                 ).whenComplete(() => Get.delete<AddToPlaylistController>());
+-              },
+-            ),
+-            (calledFromPlayer || calledFromQueue)
+-                ? const SizedBox.shrink()
+-                : ListTile(
+-                    visualDensity: const VisualDensity(vertical: -1),
+-                    leading: const Icon(Icons.merge),
+-                    title: Text("enqueueSong".tr),
+-                    onTap: () {
+-                      playerController.enqueueSong(song).whenComplete(() {
+-                        if (!context.mounted) return;
+-                        ScaffoldMessenger.of(context).showSnackBar(snackbar(
+-                            context, "songEnqueueAlert".tr,
+-                            size: SanckBarSize.MEDIUM));
+-                      });
+-                      Navigator.of(context).pop();
+-                    },
+-                  ),
+-            song.extras!['album'] != null
+-                ? ListTile(
+-                    visualDensity: const VisualDensity(vertical: -1),
+-                    leading: const Icon(Icons.album),
+-                    title: Text("goToAlbum".tr),
+-                    onTap: () {
+-                      Navigator.of(context).pop();
+-                      if (calledFromPlayer) {
+-                        playerController.playerPanelController.close();
+-                      }
+-                      if (calledFromQueue) {
+-                        playerController.playerPanelController.close();
+-                      }
+-                      Get.toNamed(ScreenNavigationSetup.albumScreen,
+-                          id: ScreenNavigationSetup.id,
+-                          arguments: (null, song.extras!['album']['id']));
+-                    },
+-                  )
+-                : const SizedBox.shrink(),
+-            ...artistWidgetList(song, context),
+-            (playlist != null &&
+-                        !playlist!.isCloudPlaylist &&
+-                        !(playlist!.playlistId == "LIBRP")) ||
+-                    (playlist != null && playlist!.isPipedPlaylist)
+-                ? ListTile(
+-                    visualDensity: const VisualDensity(vertical: -1),
+-                    leading: const Icon(Icons.delete),
+-                    title: playlist!.title == "Library Songs"
+-                        ? Text("removeFromLib".tr)
+-                        : Text("removeFromPlaylist".tr),
+-                    onTap: () {
+-                      Navigator.of(context).pop();
+-                      songInfoController
+-                          .removeSongFromPlaylist(song, playlist!)
+-                          .whenComplete(() => ScaffoldMessenger.of(Get.context!)
+-                              .showSnackBar(snackbar(Get.context!,
+-                                  "Removed from ${playlist!.title}",
+-                                  size: SanckBarSize.MEDIUM)));
+-                    },
+-                  )
+-                : const SizedBox.shrink(),
+-            (calledFromQueue)
+-                ? ListTile(
+-                    visualDensity: const VisualDensity(vertical: -1),
+-                    leading: const Icon(Icons.delete),
+-                    title: Text("removeFromQueue".tr),
+-                    onTap: () {
+-                      Navigator.of(context).pop();
+-                      if (playerController.currentSong.value!.id == song.id) {
+-                        ScaffoldMessenger.of(context).showSnackBar(snackbar(
+-                            context, "songRemovedfromQueueCurrSong".tr,
+-                            size: SanckBarSize.BIG));
+-                      } else {
+-                        playerController.removeFromQueue(song);
+-                        ScaffoldMessenger.of(context).showSnackBar(snackbar(
+-                            context, "songRemovedfromQueue".tr,
+-                            size: SanckBarSize.MEDIUM));
+-                      }
+-                    })
+-                : const SizedBox.shrink(),
+-            Obx(
+-              () => (songInfoController.isDownloaded.isTrue &&
+-                      (playlist?.playlistId != "SongDownloads" &&
+-                          playlist?.playlistId != "SongsCache"))
+-                  ? ListTile(
+-                      contentPadding: const EdgeInsets.only(left: 15),
+-                      visualDensity: const VisualDensity(vertical: -1),
+-                      leading: const Icon(Icons.delete),
+-                      title: Text("deleteDownloadData".tr),
+-                      onTap: () {
+-                        Navigator.of(context).pop();
+-                        final box = Hive.box("SongDownloads");
+-                        Get.find<LibrarySongsController>()
+-                            .removeSong(song, true,
+-                                url: box.get(song.id)['url'])
+-                            .then((value) async {
+-                          box.delete(song.id).then((value) {
+-                            if (playlist != null) {
+-                              Get.find<PlaylistScreenController>(
+-                                      tag: Key(playlist!.playlistId)
+-                                          .hashCode
+-                                          .toString())
+-                                  .checkDownloadStatus();
+-                            }
+-                            if (context.mounted) {
+-                              ScaffoldMessenger.of(context).showSnackBar(
+-                                  snackbar(
+-                                      context, "deleteDownloadedDataAlert".tr,
+-                                      size: SanckBarSize.BIG));
+-                            }
+-                          });
+-                        });
+-                      },
+-                    )
+-                  : const SizedBox.shrink(),
+-            ),
 -            ListTile(
 -              leading: const Icon(Icons.open_with),
 -              title: Text("openIn".tr),
@@ -4007,28 +4265,191 @@ index 2d653ea..9608c6d 100644
 -                  ],
 -                ),
 -              ),
-+            // Two link options: Spotify song link and YouTube song link.
-+            // Tap opens the link, the copy button copies it.
-+            _linkTile(
-+              context,
-+              icon: Ionicons.musical_notes,
-+              iconColor: const Color(0xFF1ED760),
-+              title: "Spotify song link",
-+              urlBuilder: () => _spotifyLink(song),
-+            ),
-+            _linkTile(
-+              context,
-+              icon: Ionicons.logo_youtube,
-+              iconColor: const Color(0xFFFF0033),
-+              title: "YouTube song link",
-+              urlBuilder: () async => "https://music.youtube.com/watch?v=${song.id}",
-             ),
-             if (calledFromPlayer)
-               ListTile(
-@@ -309,6 +298,53 @@ class SongInfoBottomSheet extends StatelessWidget {
-     );
-   }
- 
+-            ),
+-            if (calledFromPlayer)
+-              ListTile(
+-                contentPadding: const EdgeInsets.only(left: 15),
+-                visualDensity: const VisualDensity(vertical: -1),
+-                leading: const Icon(Icons.timer),
+-                title: Text("sleepTimer".tr),
+-                onTap: () {
++              }),
++              if (canRemove)
++                _row(
++                    Icons.remove_circle_outline,
++                    playlist!.title == "Library Songs"
++                        ? "removeFromLib".tr
++                        : "Remove from this playlist", () {
++                  Navigator.of(context).pop();
++                  songInfoController
++                      .removeSongFromPlaylist(song, playlist!)
++                      .whenComplete(() => ScaffoldMessenger.of(Get.context!)
++                          .showSnackBar(snackbar(Get.context!,
++                              "Removed from ${playlist!.title}",
++                              size: SanckBarSize.MEDIUM)));
++                }),
++              if (!inPlayerOrQueue)
++                _row(Icons.playlist_add, "Add to Queue", () {
++                  playerController.enqueueSong(song).whenComplete(() {
++                    if (!context.mounted) return;
++                    ScaffoldMessenger.of(context).showSnackBar(snackbar(
++                        context, "songEnqueueAlert".tr,
++                        size: SanckBarSize.MEDIUM));
++                  });
++                  Navigator.of(context).pop();
++                }),
++              if (!calledFromQueue &&
++                  !GetPlatform.isDesktop &&
++                  playerController.currentSong.value != null)
++                _row(Icons.menu, "Go to Queue", () => _openQueue(context)),
++              _row(Icons.album_outlined, "Go to album",
++                  () => _openAlbum(context)),
++              _row(Icons.person_outline, "Go to artists",
++                  () => _openArtists(context)),
++              _row(Icons.sensors, "Go to song radio", () {
++                Navigator.of(context).pop();
++                playerController.startRadio(song);
++              }),
++              _row(Icons.queue_music, "View song info", () {
++                showDialog(
++                  context: context,
++                  builder: (context) => SongInfoDialog(song: song),
++                );
++              }),
++              if (!inPlayerOrQueue)
++                _row(Icons.playlist_play, "playNext".tr, () {
++                  Navigator.of(context).pop();
++                  playerController.playNext(song);
++                  ScaffoldMessenger.of(context).showSnackBar(snackbar(
++                      context, "${"playnextMsg".tr} ${song.title}",
++                      size: SanckBarSize.BIG));
++                }),
++              Obx(() {
++                final liked = songInfoController.isCurrentSongFav.isTrue;
++                return _row(
++                    liked ? Icons.favorite : Icons.favorite_border,
++                    liked ? "Remove from Liked Songs" : "Add to Liked Songs",
++                    songInfoController.toggleFav);
++              }),
++              Obx(() {
++                if (songInfoController.isDownloaded.isFalse) {
++                  return _row(Icons.download_outlined, "Download",
++                      () => _download(context));
++                }
++                if (playlist?.playlistId == "SongDownloads" ||
++                    playlist?.playlistId == "SongsCache") {
++                  return const SizedBox.shrink();
++                }
++                return _row(Icons.delete_outline, "deleteDownloadData".tr,
++                    () => _deleteDownload(context));
++              }),
++              if (calledFromQueue)
++                _row(Icons.delete_outline, "removeFromQueue".tr, () {
++                  Navigator.of(context).pop();
++                  if (playerController.currentSong.value!.id == song.id) {
++                    ScaffoldMessenger.of(context).showSnackBar(snackbar(
++                        context, "songRemovedfromQueueCurrSong".tr,
++                        size: SanckBarSize.BIG));
++                  } else {
++                    playerController.removeFromQueue(song);
++                    ScaffoldMessenger.of(context).showSnackBar(snackbar(
++                        context, "songRemovedfromQueue".tr,
++                        size: SanckBarSize.MEDIUM));
++                  }
++                }),
++              if (calledFromPlayer)
++                _row(Icons.timer_outlined, "sleepTimer".tr, () {
+                   Navigator.of(context).pop();
+                   showModalBottomSheet(
+                     constraints: const BoxConstraints(maxWidth: 500),
+@@ -293,55 +181,338 @@ class SongInfoBottomSheet extends StatelessWidget {
+                     barrierColor: Colors.transparent.withAlpha(100),
+                     builder: (context) => const SleepTimerBottomSheet(),
+                   );
+-                },
++                }),
++              // Tap opens the link, the copy button copies it.
++              _linkTile(
++                context,
++                icon: Ionicons.musical_notes,
++                iconColor: const Color(0xFF1ED760),
++                title: "Spotify song link",
++                urlBuilder: () => _spotifyLink(song),
++              ),
++              _linkTile(
++                context,
++                icon: Ionicons.logo_youtube,
++                iconColor: const Color(0xFFFF0033),
++                title: "YouTube song link",
++                urlBuilder: () async =>
++                    "https://music.youtube.com/watch?v=${song.id}",
+               ),
+-            ListTile(
+-              contentPadding: const EdgeInsets.only(left: 15),
+-              visualDensity: const VisualDensity(vertical: -1),
+-              leading: const Icon(Icons.share),
+-              title: Text("shareSong".tr),
+-              onTap: () =>
+-                  Share.share("https://youtube.com/watch?v=${song.id}"),
++            ],
++          ),
++        ),
++      ),
++    );
++  }
++
++  Widget _row(IconData icon, String title, VoidCallback onTap) {
++    return ListTile(
++      contentPadding: const EdgeInsets.symmetric(horizontal: 16),
++      leading: Icon(icon, color: Colors.white70),
++      title: Text(title,
++          style: const TextStyle(color: Colors.white, fontSize: 16)),
++      onTap: onTap,
++    );
++  }
++
++  Future<void> _download(BuildContext context) async {
++    final downloader = Get.find<Downloader>();
++    final messenger = ScaffoldMessenger.of(context);
++    final cached = (await Hive.openBox("SongsCache")).containsKey(song.id);
++    if (!context.mounted) return;
++    Navigator.of(context).pop();
++    messenger.showSnackBar(snackbar(
++        Get.context!, cached ? "songAlreadyOfflineAlert".tr : "Downloading",
++        size: SanckBarSize.BIG));
++    if (!cached) downloader.download(song);
++  }
++
++  void _deleteDownload(BuildContext context) {
++    Navigator.of(context).pop();
++    final box = Hive.box("SongDownloads");
++    Get.find<LibrarySongsController>()
++        .removeSong(song, true, url: box.get(song.id)['url'])
++        .then((value) async {
++      box.delete(song.id).then((value) {
++        if (playlist != null) {
++          Get.find<PlaylistScreenController>(
++                  tag: Key(playlist!.playlistId).hashCode.toString())
++              .checkDownloadStatus();
++        }
++        if (context.mounted) {
++          ScaffoldMessenger.of(context).showSnackBar(snackbar(
++              context, "deleteDownloadedDataAlert".tr,
++              size: SanckBarSize.BIG));
++        }
++      });
++    });
++  }
++
++  void _openQueue(BuildContext context) {
++    final playerController = Get.find<PlayerController>();
++    final rootNavigator = Navigator.of(context, rootNavigator: true);
++    Navigator.of(context).pop();
++    rootNavigator.popUntil((r) => r.isFirst);
++    playerController.playerPanelController.open();
++    playerController.queuePanelController.open();
++  }
++
 +  /// Spotify link for [song]. Songs imported from a Spotify library keep the
 +  /// match Spotify id -> YouTube id in the `SpotifyMatches` box, so the
 +  /// original track link can be recovered; otherwise open a Spotify search.
@@ -4076,9 +4497,250 @@ index 2d653ea..9608c6d 100644
 +    );
 +  }
 +
-   List<Widget> artistWidgetList(MediaItem song, BuildContext context) {
-     final artistList = [];
-     final artists = song.extras!['artists'];
++  List<Map> _artistsWithId(MediaItem item) => [
++        for (final a in (item.extras?['artists'] as List? ?? []))
++          if (a is Map && a['id'] != null) a
++      ];
++
++  Future<void> _openAlbum(BuildContext context) async {
++    final playerController = Get.find<PlayerController>();
++    final rootNavigator = Navigator.of(context, rootNavigator: true);
++    Navigator.of(context).pop();
++
++    final String? id = song.extras?['album']?['id'] ??
++        await _lookUp<String>((item) => item.extras?['album']?['id']);
++    if (id == null) {
++      _notify("Album not available for this song");
++      return;
++    }
++    await _openPage(rootNavigator, playerController,
++        ScreenNavigationSetup.albumScreen, (null, id));
++  }
++
++  /// Opens the artist page, asking which one first if there are several.
++  Future<void> _openArtists(BuildContext context) async {
++    final playerController = Get.find<PlayerController>();
++    final rootNavigator = Navigator.of(context, rootNavigator: true);
++    Navigator.of(context).pop();
++
++    var artists = _artistsWithId(song);
++    final named = (song.extras?['artists'] as List? ?? []).length;
++    if (artists.isEmpty || artists.length < named) {
++      final found = await _lookUp<List<Map>>((item) {
++        final list = _artistsWithId(item);
++        return list.isEmpty ? null : list;
++      });
++      if (found != null && found.length > artists.length) artists = found;
++    }
++    if (artists.isEmpty) {
++      _notify("Artist not available for this song");
++      return;
++    }
++
++    String? id = artists.first['id'];
++    if (artists.length > 1) {
++      id = await showModalBottomSheet<String>(
++        context: rootNavigator.context,
++        useRootNavigator: true,
++        isScrollControlled: true,
++        constraints: const BoxConstraints(maxWidth: 500),
++        backgroundColor: const Color(0xFF1F1F1F),
++        shape: const RoundedRectangleBorder(
++            borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
++        builder: (_) => _ArtistsSheet(artists),
++      );
++    }
++    if (id == null) return; // list dismissed
++    await _openPage(rootNavigator, playerController,
++        ScreenNavigationSetup.artistScreen, [true, id]);
++  }
++
++  void _notify(String message) {
++    ScaffoldMessenger.of(Get.context!).showSnackBar(
++        snackbar(Get.context!, message, size: SanckBarSize.BIG));
++  }
++
++  Future<void> _openPage(
++      NavigatorState rootNavigator,
++      PlayerController playerController,
++      String route,
++      Object arguments) async {
++    // Close full-screen pages (such as lyrics) that would cover the new page
++    rootNavigator.popUntil((r) => r.isFirst);
++    if (calledFromPlayer || calledFromQueue) {
++      playerController.playerPanelController.close();
++    }
++    // Allow opening another artist from an artist page
++    await Get.toNamed(route,
++        id: ScreenNavigationSetup.id,
++        arguments: arguments,
++        preventDuplicates: false);
++  }
++
++  /// For songs saved without album or artist ids. Checks the song's own
++  /// YouTube Music entry, then a song search that must match both title and
++  /// artist.
++  Future<T?> _lookUp<T>(T? Function(MediaItem) read) async {
++    final music = Get.find<MusicServices>();
++    try {
++      final watch = await music.getWatchPlaylist(videoId: song.id, limit: 1);
++      for (final MediaItem item in watch['tracks']) {
++        if (item.id != song.id) continue;
++        final value = read(item);
++        if (value != null) return value;
++      }
++    } catch (e) {
++      printERROR("Song details lookup failed: $e");
++    }
++    try {
++      final title = song.title.trim().toLowerCase();
++      final artist = (song.artist ?? '').toLowerCase();
++      final res = await music
++          .search("${song.title} ${song.artist ?? ''}", filter: "songs");
++      for (final item in res.values
++          .whereType<List>()
++          .expand((l) => l)
++          .whereType<MediaItem>()) {
++        final names = (item.extras?['artists'] as List? ?? [])
++            .map((a) => '${a['name']}'.toLowerCase());
++        if (item.title.trim().toLowerCase() != title ||
++            !names.any((n) => n.isNotEmpty && artist.contains(n))) {
++          continue;
++        }
++        final value = read(item);
++        if (value != null) return value;
++      }
++    } catch (e) {
++      printERROR("Song search lookup failed: $e");
++    }
++    return null;
++  }
++}
++
++class _DragHandle extends StatelessWidget {
++  const _DragHandle();
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      width: 36,
++      height: 4,
++      margin: const EdgeInsets.symmetric(vertical: 10),
++      decoration: BoxDecoration(
++          color: Colors.white30, borderRadius: BorderRadius.circular(2)),
++    );
++  }
++}
++
++/// "Artists" list. Pops the id of the chosen artist.
++class _ArtistsSheet extends StatelessWidget {
++  const _ArtistsSheet(this.artists);
++  final List<Map> artists;
++
++  @override
++  Widget build(BuildContext context) {
++    return SafeArea(
++      child: SingleChildScrollView(
++        child: Column(
++          mainAxisSize: MainAxisSize.min,
++          children: [
++            const _DragHandle(),
++            const Padding(
++              padding: EdgeInsets.symmetric(vertical: 16),
++              child: Text("Artists",
++                  style: TextStyle(
++                      color: Colors.white,
++                      fontSize: 18,
++                      fontWeight: FontWeight.w700)),
+             ),
++            for (final artist in artists) _ArtistRow(artist),
++            const SizedBox(height: 16),
+           ],
+         ),
+       ),
+     );
+   }
++}
+ 
+-  List<Widget> artistWidgetList(MediaItem song, BuildContext context) {
+-    final artistList = [];
+-    final artists = song.extras!['artists'];
+-    if (artists != null) {
+-      for (dynamic each in artists) {
+-        if (each.containsKey("id") && each['id'] != null) artistList.add(each);
+-      }
++class _ArtistRow extends StatefulWidget {
++  const _ArtistRow(this.artist);
++  final Map artist;
++
++  @override
++  State<_ArtistRow> createState() => _ArtistRowState();
++}
++
++class _ArtistRowState extends State<_ArtistRow> {
++  late final Future<String?> _picture = _loadPicture();
++
++  Future<String?> _loadPicture() async {
++    try {
++      final info =
++          await Get.find<MusicServices>().getArtist(widget.artist['id']);
++      return info['thumbnails']?.last['url'];
++    } catch (_) {
++      return null; // keep the placeholder icon
+     }
+-    return artistList.isNotEmpty
+-        ? artistList
+-            .map((e) => ListTile(
+-                  onTap: () async {
+-                    Navigator.of(context).pop();
+-                    if (calledFromPlayer) {
+-                      Get.find<PlayerController>()
+-                          .playerPanelController
+-                          .close();
+-                    }
+-                    if (calledFromQueue) {
+-                      final playerController = Get.find<PlayerController>();
+-                      playerController.playerPanelController.close();
+-                    }
+-                    await Get.toNamed(ScreenNavigationSetup.artistScreen,
+-                        id: ScreenNavigationSetup.id,
+-                        preventDuplicates: true,
+-                        arguments: [true, e['id']]);
+-                  },
+-                  tileColor: Colors.transparent,
+-                  leading: const Icon(Icons.person),
+-                  title: Text("${"viewArtist".tr} (${e['name']})"),
+-                ))
+-            .toList()
+-        : [const SizedBox.shrink()];
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    return ListTile(
++      contentPadding: const EdgeInsets.symmetric(horizontal: 22, vertical: 4),
++      minVerticalPadding: 8,
++      leading: FutureBuilder<String?>(
++        future: _picture,
++        builder: (context, snapshot) {
++          final url = snapshot.data;
++          return CircleAvatar(
++            radius: 24,
++            backgroundColor: Colors.white12,
++            backgroundImage: url == null ? null : NetworkImage(url),
++            child: url == null
++                ? const Icon(Icons.person, color: Colors.white54)
++                : null,
++          );
++        },
++      ),
++      title: Text('${widget.artist['name']}',
++          style: const TextStyle(color: Colors.white, fontSize: 16)),
++      onTap: () => Navigator.of(context).pop(widget.artist['id'] as String),
++    );
+   }
+ }
+ 
 diff --git a/lib/ui/widgets/spotify_discover.dart b/lib/ui/widgets/spotify_discover.dart
 new file mode 100644
 index 0000000..3a72e1c

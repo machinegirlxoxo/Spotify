@@ -1880,30 +1880,727 @@ index 6a98ac5..1d9ab83 100644
    }
  
 diff --git a/lib/ui/screens/Artists/artist_screen.dart b/lib/ui/screens/Artists/artist_screen.dart
-index c52ae40..1552a63 100644
+index c52ae40..58511aa 100644
 --- a/lib/ui/screens/Artists/artist_screen.dart
 +++ b/lib/ui/screens/Artists/artist_screen.dart
-@@ -73,7 +73,6 @@ class ArtistScreen extends StatelessWidget {
-                           destinations: [
-                             "about".tr,
-                             "songs".tr,
+@@ -1,307 +1,643 @@
++import 'package:audio_service/audio_service.dart';
++import 'package:cached_network_image/cached_network_image.dart';
+ import 'package:flutter/material.dart';
+ import 'package:get/get.dart';
+-
+-import '/ui/screens/Artists/artist_screen_v2.dart';
+-import '/ui/screens/Settings/settings_screen_controller.dart';
+-import '../../widgets/animated_screen_transition.dart';
+-import '../../widgets/loader.dart';
+-import '../../widgets/separate_tab_item_widget.dart';
+-import '/ui/player/player_controller.dart';
+-import '/ui/widgets/image_widget.dart';
++import 'package:hive/hive.dart';
+ import 'package:share_plus/share_plus.dart';
++
++import '../../../models/album.dart';
++import '../../../models/artist.dart';
+ import '../../navigator.dart';
++import '../../widgets/image_widget.dart';
++import '../../widgets/loader.dart';
+ import '../../widgets/snackbar.dart';
++import '../../widgets/songinfo_bottom_sheet.dart';
++import '../../widgets/spotify_style.dart';
++import '/ui/player/player_controller.dart';
+ import 'artist_screen_controller.dart';
+ 
++const _headerHeight = 380.0;
++
+ class ArtistScreen extends StatelessWidget {
+   const ArtistScreen({super.key});
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final playerController = Get.find<PlayerController>();
+     final tag = key.hashCode.toString();
+-    final ArtistScreenController artistScreenController =
+-        Get.isRegistered<ArtistScreenController>(tag: tag)
+-            ? Get.find<ArtistScreenController>(tag: tag)
+-            : Get.put(ArtistScreenController(), tag: tag);
++    final controller = Get.isRegistered<ArtistScreenController>(tag: tag)
++        ? Get.find<ArtistScreenController>(tag: tag)
++        : Get.put(ArtistScreenController(), tag: tag);
+     return Scaffold(
+-      floatingActionButton: Obx(
+-        () => Padding(
+-          padding: EdgeInsets.only(
+-              bottom: playerController.playerPanelMinHeight.value),
+-          child: SizedBox(
+-            height: 60,
+-            width: 60,
+-            child: FittedBox(
+-              child: FloatingActionButton(
+-                  focusElevation: 0,
+-                  shape: const RoundedRectangleBorder(
+-                      borderRadius: BorderRadius.all(Radius.circular(14))),
+-                  elevation: 0,
+-                  onPressed: () async {
+-                    final radioId = artistScreenController.artist_.radioId;
+-                    if (radioId == null) {
+-                      ScaffoldMessenger.of(context).showSnackBar(snackbar(
+-                          context, "radioNotAvailable".tr,
+-                          size: SanckBarSize.BIG));
+-                      return;
+-                    }
+-                    playerController.startRadio(null,
+-                        playlistid: artistScreenController.artist_.radioId);
+-                  },
+-                  child: const Icon(Icons.sensors)),
+-            ),
++      backgroundColor: spBg,
++      body: Obx(() => controller.isArtistContentFetced.isTrue
++          ? _ArtistPage(controller)
++          : const Center(child: LoadingIndicator())),
++    );
++  }
++}
++
++void _goBack() =>
++    Get.nestedKey(ScreenNavigationSetup.id)!.currentState!.pop();
++
++void _openAlbum(Album album) => Get.toNamed(ScreenNavigationSetup.albumScreen,
++    id: ScreenNavigationSetup.id, arguments: (album, album.browseId));
++
++/// Items of an artist page section as shown on the page itself.
++List<T> _items<T>(Map data, String section) =>
++    ((data[section]?['content'] ?? []) as List).whereType<T>().toList();
++
++/// Every item of a section, falling back to what the page already has.
++Future<List<T>> _allItems<T>(
++    ArtistScreenController controller, String section, String category) async {
++  final data = controller.artistData;
++  final endpoint = data[section];
++  if (endpoint != null && endpoint['params'] != null) {
++    try {
++      // the request removes keys from the map it is given, so pass a copy
++      final res = await controller.musicServices.getArtistRealtedContent(
++          Map<String, dynamic>.from(endpoint), category);
++      final list = (res['results'] as List).whereType<T>().toList();
++      if (list.isNotEmpty) return list;
++    } catch (_) {}
++  }
++  return _items<T>(data, section);
++}
++
++class _ArtistPage extends StatefulWidget {
++  const _ArtistPage(this.controller);
++  final ArtistScreenController controller;
++
++  @override
++  State<_ArtistPage> createState() => _ArtistPageState();
++}
++
++class _ArtistPageState extends State<_ArtistPage> {
++  final _player = Get.find<PlayerController>();
++  bool _videos = false;
++  bool _aboutExpanded = false;
++
++  ArtistScreenController get controller => widget.controller;
++  Map get data => controller.artistData;
++  String get name => controller.artist_.name;
++
++  String get image {
++    final list = data['thumbnails'] as List?;
++    return list == null || list.isEmpty ? '' : list.last['url'] as String;
++  }
++
++  String get listeners {
++    final monthly = data['monthlyListeners'];
++    if (monthly != null) return '$monthly';
++    final subscribers = data['subscribers'];
++    return subscribers == null ? '' : '$subscribers subscribers';
++  }
++
++  Future<void> _play() async {
++    final songs =
++        List<MediaItem>.of(await _allItems(controller, 'Songs', 'Songs'));
++    if (songs.isEmpty) return;
++    if (spShufflePlay.isTrue) songs.shuffle();
++    await _player.playPlayListSong(songs, 0);
++  }
++
++  Future<void> _toggleFollow() async {
++    final add = controller.isAddedToLibrary.isFalse;
++    final done = await controller.addNremoveFromLibrary(add: add);
++    if (done || !mounted) return;
++    ScaffoldMessenger.of(context).showSnackBar(
++        snackbar(context, "operationFailed".tr, size: SanckBarSize.MEDIUM));
++  }
++
++  void _showMore() {
++    showModalBottomSheet(
++      context: context,
++      useRootNavigator: true,
++      backgroundColor: spSurface,
++      builder: (sheet) => SafeArea(
++        child: Column(mainAxisSize: MainAxisSize.min, children: [
++          ListTile(
++              leading: const Icon(Icons.share_outlined, color: Colors.white70),
++              title: const Text("Share", style: TextStyle(color: Colors.white)),
++              onTap: () {
++                Navigator.of(sheet).pop();
++                Share.share(
++                    "https://music.youtube.com/channel/${controller.artist_.browseId}");
++              }),
++          if (controller.artist_.radioId != null)
++            ListTile(
++                leading: const Icon(Icons.sensors, color: Colors.white70),
++                title: const Text("Go to artist radio",
++                    style: TextStyle(color: Colors.white)),
++                onTap: () {
++                  Navigator.of(sheet).pop();
++                  _player.startRadio(null,
++                      playlistid: controller.artist_.radioId);
++                }),
++        ]),
++      ),
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final videos = _items<MediaItem>(data, 'Videos');
++    final content =
++        _videos && videos.isNotEmpty ? _videoList(videos) : _music();
++    return CustomScrollView(
++      slivers: [
++        _header(),
++        SliverToBoxAdapter(child: _actions()),
++        SliverPersistentHeader(
++          pinned: true,
++          delegate: _TabsHeader(
++            videos: _videos,
++            hasVideos: videos.isNotEmpty,
++            onChanged: (value) => setState(() => _videos = value),
+           ),
+         ),
++        SliverList(delegate: SliverChildListDelegate(content)),
++        // room for the mini player
++        SliverToBoxAdapter(
++            child: Obx(() => SizedBox(
++                height: _player.playerPanelMinHeight.value + 40))),
++      ],
++    );
++  }
++
++  Widget _header() {
++    final top = MediaQuery.of(context).padding.top;
++    return SliverAppBar(
++      pinned: true,
++      expandedHeight: _headerHeight - top,
++      backgroundColor: spSurface,
++      automaticallyImplyLeading: false,
++      leading: _circleButton(Icons.arrow_back, _goBack),
++      actions: [_circleButton(Icons.more_vert, _showMore)],
++      flexibleSpace: LayoutBuilder(builder: (context, constraints) {
++        final min = kToolbarHeight + top;
++        final open = ((constraints.maxHeight - min) / (_headerHeight - min))
++            .clamp(0.0, 1.0);
++        return Stack(fit: StackFit.expand, children: [
++          Opacity(
++            opacity: open,
++            child: Stack(fit: StackFit.expand, children: [
++              if (image.isNotEmpty)
++                CachedNetworkImage(
++                    imageUrl: image,
++                    fit: BoxFit.cover,
++                    errorWidget: (_, __, ___) => const SizedBox.shrink()),
++              const DecoratedBox(
++                decoration: BoxDecoration(
++                  gradient: LinearGradient(
++                      begin: Alignment.center,
++                      end: Alignment.bottomCenter,
++                      colors: [Colors.transparent, Colors.black87]),
++                ),
++              ),
++              Positioned(
++                left: 16,
++                right: 16,
++                bottom: 16,
++                child: FittedBox(
++                  fit: BoxFit.scaleDown,
++                  alignment: Alignment.bottomLeft,
++                  child: Text(name,
++                      style: const TextStyle(
++                          color: Colors.white,
++                          fontSize: 44,
++                          fontWeight: FontWeight.w900)),
++                ),
++              ),
++            ]),
++          ),
++          if (open < 0.15)
++            Positioned(
++              top: top,
++              left: 56,
++              right: 56,
++              height: kToolbarHeight,
++              child: Center(
++                child: Text(name,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: const TextStyle(
++                        color: Colors.white,
++                        fontSize: 16,
++                        fontWeight: FontWeight.w700)),
++              ),
++            ),
++        ]);
++      }),
++    );
++  }
++
++  Widget _circleButton(IconData icon, VoidCallback onPressed) {
++    return Center(
++      child: CircleAvatar(
++        radius: 20,
++        backgroundColor: Colors.black38,
++        child: IconButton(
++          padding: EdgeInsets.zero,
++          icon: Icon(icon, color: Colors.white),
++          onPressed: onPressed,
++        ),
+       ),
+-      body: GetPlatform.isDesktop ||
+-              Get.find<SettingsScreenController>().isBottomNavBarEnabled.value
+-          ? ArtistScreenBN(
+-              artistScreenController: artistScreenController, tag: tag)
+-          : Row(
+-              children: [
+-                Align(
+-                  alignment: Alignment.topCenter,
+-                  child: SingleChildScrollView(
+-                    padding: const EdgeInsets.only(bottom: 80),
+-                    child: IntrinsicHeight(
+-                      child: Obx(
+-                        () => NavigationRail(
+-                          onDestinationSelected:
+-                              artistScreenController.onDestinationSelected,
+-                          minWidth: 60,
+-                          destinations: [
+-                            "about".tr,
+-                            "songs".tr,
 -                            "videos".tr,
-                             "albums".tr,
-                             "singles".tr
-                           ].map((e) => railDestination(e)).toList(),
-@@ -163,7 +162,7 @@ class Body extends StatelessWidget {
-     } else {
-       final separatedContent = artistScreenController.sepataredContent;
-       final currentTabName =
+-                            "albums".tr,
+-                            "singles".tr
+-                          ].map((e) => railDestination(e)).toList(),
+-                          leading: Column(
++    );
++  }
++
++  Widget _followButton() {
++    return Obx(() => OutlinedButton(
++          style: OutlinedButton.styleFrom(
++              foregroundColor: Colors.white,
++              side: const BorderSide(color: Colors.white38),
++              shape: const StadiumBorder()),
++          onPressed: _toggleFollow,
++          child: Text(
++              controller.isAddedToLibrary.isTrue ? "Following" : "Follow",
++              style: const TextStyle(fontWeight: FontWeight.w700)),
++        ));
++  }
++
++  Widget _actions() {
++    final releases = [
++      ..._items<Album>(data, 'Albums'),
++      ..._items<Album>(data, 'Singles & EPs'),
++    ];
++    return Padding(
++      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
++      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++        if (listeners.isNotEmpty)
++          Text(listeners, style: const TextStyle(color: spGrey)),
++        const SizedBox(height: 8),
++        Row(children: [
++          if (releases.isNotEmpty) ...[
++            GestureDetector(
++              onTap: () => _openAlbum(releases.first),
++              child: ImageWidget(album: releases.first, size: 38),
++            ),
++            const SizedBox(width: 16),
++          ],
++          _followButton(),
++          const Spacer(),
++          Obx(() => IconButton(
++                iconSize: 30,
++                tooltip: "shuffle".tr,
++                onPressed: toggleSpShufflePlay,
++                icon: Icon(Icons.shuffle,
++                    color: spShufflePlay.isTrue ? spGreen : Colors.grey),
++              )),
++          const SizedBox(width: 8),
++          CircleAvatar(
++            radius: 28,
++            backgroundColor: spGreen,
++            child: IconButton(
++              iconSize: 32,
++              padding: EdgeInsets.zero,
++              icon: const Icon(Icons.play_arrow_rounded, color: Colors.black),
++              onPressed: _play,
++            ),
++          ),
++        ]),
++      ]),
++    );
++  }
++
++  Widget _title(String text, {VoidCallback? onShowAll}) {
++    return Padding(
++      padding: const EdgeInsets.fromLTRB(16, 24, 8, 12),
++      child: Row(children: [
++        Expanded(
++          child: Text(text,
++              style: const TextStyle(
++                  color: Colors.white,
++                  fontSize: 20,
++                  fontWeight: FontWeight.w800)),
++        ),
++        if (onShowAll != null)
++          TextButton(
++              onPressed: onShowAll,
++              child: const Text("Show all",
++                  style: TextStyle(
++                      color: spGrey, fontWeight: FontWeight.w700))),
++      ]),
++    );
++  }
++
++  List<Widget> _music() {
++    final songs = _items<MediaItem>(data, 'Songs').take(5).toList();
++    final albums = _items<Album>(data, 'Albums');
++    final singles = _items<Album>(data, 'Singles & EPs');
++    // two of each, topped up from whichever has more
++    final albumCount = (4 - singles.length.clamp(0, 2)).clamp(0, albums.length);
++    final popular = [
++      ...albums.take(albumCount).map((a) => (a, "Album")),
++      ...singles.take(4 - albumCount).map((a) => (a, "Single")),
++    ];
++    final about = data['description'] as String?;
++    final related = _items<Artist>(data, 'Related');
++
++    return [
++      if (songs.isNotEmpty) _title("Popular"),
++      for (var i = 0; i < songs.length; i++)
++        _songRow(songs, i, data['Plays']?[songs[i].id] ?? songs[i].artist ?? ''),
++      if (popular.isNotEmpty) ...[
++        _title("Popular releases", onShowAll: _openDiscography),
++        for (final (album, type) in popular) _ReleaseRow(album, type),
++        Center(
++          child: OutlinedButton(
++            style: OutlinedButton.styleFrom(
++                foregroundColor: Colors.white,
++                side: const BorderSide(color: Colors.white38),
++                shape: const StadiumBorder()),
++            onPressed: _openDiscography,
++            child: const Text("See discography"),
++          ),
++        ),
++      ],
++      _title("About"),
++      _about(about),
++      if (related.isNotEmpty) ...[
++        _title("Fans also like"),
++        SizedBox(
++          height: 170,
++          child: ListView.separated(
++            scrollDirection: Axis.horizontal,
++            padding: const EdgeInsets.symmetric(horizontal: 16),
++            itemCount: related.length,
++            separatorBuilder: (_, __) => const SizedBox(width: 16),
++            itemBuilder: (_, i) => GestureDetector(
++              onTap: () => Get.toNamed(ScreenNavigationSetup.artistScreen,
++                  id: ScreenNavigationSetup.id,
++                  arguments: [false, related[i]],
++                  preventDuplicates: false),
++              child: SizedBox(
++                width: 130,
++                child: Column(children: [
++                  ImageWidget(artist: related[i], size: 130),
++                  const SizedBox(height: 8),
++                  Text(related[i].name,
++                      maxLines: 1,
++                      overflow: TextOverflow.ellipsis,
++                      style: const TextStyle(color: Colors.white)),
++                ]),
++              ),
++            ),
++          ),
++        ),
++      ],
++    ];
++  }
++
++  Widget _songRow(List<MediaItem> songs, int index, String subtitle) {
++    final song = songs[index];
++    return ListTile(
++      contentPadding: const EdgeInsets.only(left: 16, right: 4),
++      onTap: () => _player.playPlayListSong(List<MediaItem>.of(songs), index),
++      leading: Row(mainAxisSize: MainAxisSize.min, children: [
++        SizedBox(
++            width: 24,
++            child: Text('${index + 1}',
++                style: const TextStyle(color: Colors.white))),
++        ImageWidget(song: song, size: 50),
++      ]),
++      title: Text(song.title,
++          maxLines: 1,
++          overflow: TextOverflow.ellipsis,
++          style: const TextStyle(color: Colors.white)),
++      subtitle: Text(subtitle,
++          maxLines: 1,
++          overflow: TextOverflow.ellipsis,
++          style: const TextStyle(color: spGrey)),
++      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
++        FutureBuilder<Box>(
++          future: Hive.openBox("LIBFAV"),
++          builder: (_, snapshot) =>
++              snapshot.data?.containsKey(song.id) ?? false
++                  ? const Icon(Icons.check_circle, color: spGreen, size: 22)
++                  : const SizedBox.shrink(),
++        ),
++        IconButton(
++          icon: const Icon(Icons.more_vert, color: spGrey),
++          onPressed: () => showModalBottomSheet(
++            constraints: const BoxConstraints(maxWidth: 500),
++            shape: const RoundedRectangleBorder(
++                borderRadius:
++                    BorderRadius.vertical(top: Radius.circular(10))),
++            isScrollControlled: true,
++            context: _player.homeScaffoldkey.currentState!.context,
++            barrierColor: Colors.transparent.withAlpha(100),
++            builder: (_) => SongInfoBottomSheet(song),
++          ).whenComplete(() {
++            Get.delete<SongInfoController>();
++            if (mounted) setState(() {}); // the liked mark may have changed
++          }),
++        ),
++      ]),
++    );
++  }
++
++  List<Widget> _videoList(List<MediaItem> videos) => [
++        const SizedBox(height: 12),
++        for (var i = 0; i < videos.length; i++)
++          _songRow(videos, i, videos[i].artist ?? ''),
++      ];
++
++  Widget _about(String? about) {
++    return Padding(
++      padding: const EdgeInsets.symmetric(horizontal: 16),
++      child: Material(
++        color: spSurface,
++        borderRadius: BorderRadius.circular(16),
++        clipBehavior: Clip.antiAlias,
++        child: InkWell(
++          onTap: () => setState(() => _aboutExpanded = !_aboutExpanded),
++          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++            if (image.isNotEmpty)
++              AspectRatio(
++                aspectRatio: 4 / 3,
++                child: CachedNetworkImage(
++                    imageUrl: image,
++                    fit: BoxFit.cover,
++                    errorWidget: (_, __, ___) => const SizedBox.shrink()),
++              ),
++            Padding(
++              padding: const EdgeInsets.all(16),
++              child: Column(
++                  crossAxisAlignment: CrossAxisAlignment.start,
++                  children: [
++                    Row(children: [
++                      Expanded(
++                        child: Column(
++                            crossAxisAlignment: CrossAxisAlignment.start,
+                             children: [
+-                              SizedBox(
+-                                height: context.isLandscape ? 20.0 : 45.0,
+-                              ),
+-                              IconButton(
+-                                icon: Icon(
+-                                  Icons.arrow_back_ios_new,
+-                                  color: Theme.of(context)
+-                                      .textTheme
+-                                      .titleMedium!
+-                                      .color,
+-                                ),
+-                                onPressed: () {
+-                                  Get.nestedKey(ScreenNavigationSetup.id)!
+-                                      .currentState!
+-                                      .pop();
+-                                },
+-                              ),
+-                              const SizedBox(
+-                                height: 10,
+-                              ),
+-                            ],
+-                          ),
+-                          labelType: NavigationRailLabelType.all,
+-                          selectedIndex: artistScreenController
+-                              .navigationRailCurrentIndex.value,
+-                        ),
+-                      ),
+-                    ),
+-                  ),
+-                ),
+-                Expanded(
+-                  child: Obx(
+-                    () => AnimatedScreenTransition(
+-                      enabled: Get.find<SettingsScreenController>()
+-                          .isTransitionAnimationDisabled
+-                          .isFalse,
+-                      resverse: artistScreenController.isTabTransitionReversed,
+-                      child: Center(
+-                        key: ValueKey<int>(artistScreenController
+-                            .navigationRailCurrentIndex.value),
+-                        child: Body(tag: tag),
++                              Text(name,
++                                  style: const TextStyle(
++                                      color: Colors.white,
++                                      fontSize: 20,
++                                      fontWeight: FontWeight.w800)),
++                              Text(listeners,
++                                  style: const TextStyle(color: spGrey)),
++                            ]),
+                       ),
+-                    ),
+-                  ),
+-                ),
+-              ],
++                      _followButton(),
++                    ]),
++                    const SizedBox(height: 16),
++                    Text(about ?? "artistDesNotAvailable".tr,
++                        maxLines: _aboutExpanded ? null : 3,
++                        overflow:
++                            _aboutExpanded ? null : TextOverflow.ellipsis,
++                        style: const TextStyle(color: spGrey, height: 1.4)),
++                    if (about != null)
++                      Text(_aboutExpanded ? "see less" : "see more",
++                          style: const TextStyle(
++                              color: Colors.white,
++                              fontWeight: FontWeight.w700)),
++                  ]),
+             ),
++          ]),
++        ),
++      ),
+     );
+   }
+ 
+-  NavigationRailDestination railDestination(String label) {
+-    return NavigationRailDestination(
+-      icon: const SizedBox.shrink(),
+-      label: RotatedBox(quarterTurns: -1, child: Text(label)),
++  void _openDiscography() {
++    Navigator.of(context).push(
++        MaterialPageRoute(builder: (_) => _Discography(controller, name)));
++  }
++}
++
++class _ReleaseRow extends StatelessWidget {
++  const _ReleaseRow(this.album, this.type);
++  final Album album;
++  final String type;
++
++  @override
++  Widget build(BuildContext context) {
++    final year = album.year ?? '';
++    return InkWell(
++      onTap: () => _openAlbum(album),
++      child: Padding(
++        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
++        child: Row(children: [
++          ImageWidget(album: album, size: 88),
++          const SizedBox(width: 12),
++          Expanded(
++            child:
++                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++              Text(album.title,
++                  maxLines: 2,
++                  overflow: TextOverflow.ellipsis,
++                  style: const TextStyle(color: Colors.white, fontSize: 16)),
++              const SizedBox(height: 6),
++              Text(year.isEmpty ? type : "$type • $year",
++                  style: const TextStyle(color: spGrey)),
++            ]),
++          ),
++        ]),
++      ),
+     );
+   }
+ }
+ 
+-class Body extends StatelessWidget {
+-  const Body({
+-    super.key,
+-    required this.tag,
+-  });
++/// All albums and singles of the artist.
++class _Discography extends StatefulWidget {
++  const _Discography(this.controller, this.name);
++  final ArtistScreenController controller;
++  final String name;
+ 
+-  final String tag;
++  @override
++  State<_Discography> createState() => _DiscographyState();
++}
++
++class _DiscographyState extends State<_Discography> {
++  late final Future<List<(Album, String)>> _releases = _load();
++
++  Future<List<(Album, String)>> _load() async {
++    final albums =
++        await _allItems<Album>(widget.controller, 'Albums', 'Albums');
++    final singles =
++        await _allItems<Album>(widget.controller, 'Singles & EPs', 'Singles');
++    return [
++      ...albums.map((a) => (a, "Album")),
++      ...singles.map((a) => (a, "Single")),
++    ];
++  }
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final ArtistScreenController artistScreenController =
+-        Get.find<ArtistScreenController>(tag: tag);
+-
+-    final tabIndex = artistScreenController.navigationRailCurrentIndex.value;
+-
+-    if (tabIndex == 0) {
+-      return Obx(() => artistScreenController.isArtistContentFetced.isTrue
+-          ? AboutArtist(
+-              artistScreenController: artistScreenController,
+-            )
+-          : const Center(
+-              child: LoadingIndicator(),
+-            ));
+-    } else {
+-      final separatedContent = artistScreenController.sepataredContent;
+-      final currentTabName =
 -          ["About", "Songs", "Videos", "Albums", "Singles"][tabIndex];
-+          ["About", "Songs", "Albums", "Singles"][tabIndex];
-       return Obx(() {
-         if (artistScreenController.isSeparatedArtistContentFetced.isFalse &&
-             artistScreenController.navigationRailCurrentIndex.value != 0) {
-@@ -179,13 +178,11 @@ class Body extends StatelessWidget {
-           topPadding: context.isLandscape ? 50.0 : 80.0,
-           scrollController: currentTabName == "Songs"
-               ? artistScreenController.songScrollController
+-      return Obx(() {
+-        if (artistScreenController.isSeparatedArtistContentFetced.isFalse &&
+-            artistScreenController.navigationRailCurrentIndex.value != 0) {
+-          return const Center(child: LoadingIndicator());
+-        }
+-        return SeparateTabItemWidget(
+-          artistControllerTag: tag,
+-          isResultWidget: false,
+-          items: separatedContent.containsKey(currentTabName)
+-              ? separatedContent[currentTabName]['results']
+-              : [],
+-          title: currentTabName,
+-          topPadding: context.isLandscape ? 50.0 : 80.0,
+-          scrollController: currentTabName == "Songs"
+-              ? artistScreenController.songScrollController
 -              : currentTabName == "Videos"
 -                  ? artistScreenController.videoScrollController
 -                  : currentTabName == "Albums"
@@ -1911,14 +2608,192 @@ index c52ae40..1552a63 100644
 -                      : currentTabName == "Singles"
 -                          ? artistScreenController.singlesScrollController
 -                          : null,
-+              : currentTabName == "Albums"
-+                  ? artistScreenController.albumScrollController
-+                  : currentTabName == "Singles"
-+                      ? artistScreenController.singlesScrollController
-+                      : null,
-         );
-       });
-     }
+-        );
+-      });
+-    }
++    final player = Get.find<PlayerController>();
++    return Scaffold(
++      backgroundColor: spBg,
++      appBar: AppBar(backgroundColor: spBg, title: Text(widget.name)),
++      body: FutureBuilder(
++        future: _releases,
++        builder: (_, snapshot) {
++          final releases = snapshot.data;
++          if (releases == null) {
++            return const Center(child: LoadingIndicator());
++          }
++          return ListView(
++            padding: EdgeInsets.only(
++                bottom: player.playerPanelMinHeight.value + 40),
++            children: [
++              for (final (album, type) in releases) _ReleaseRow(album, type)
++            ],
++          );
++        },
++      ),
++    );
+   }
+ }
+ 
+-class AboutArtist extends StatelessWidget {
+-  const AboutArtist(
+-      {super.key,
+-      required this.artistScreenController,
+-      this.padding = const EdgeInsets.only(bottom: 90, top: 70)});
+-  final EdgeInsetsGeometry padding;
+-  final ArtistScreenController artistScreenController;
++class _TabsHeader extends SliverPersistentHeaderDelegate {
++  _TabsHeader(
++      {required this.videos,
++      required this.hasVideos,
++      required this.onChanged});
++  final bool videos;
++  final bool hasVideos;
++  final ValueChanged<bool> onChanged;
+ 
+   @override
+-  Widget build(BuildContext context) {
+-    final artistData = artistScreenController.artistData;
+-    return Align(
+-      alignment: Alignment.topCenter,
+-      child: Padding(
+-        padding: const EdgeInsets.all(8.0),
+-        child: SingleChildScrollView(
+-          padding: padding,
+-          child: artistScreenController.isArtistContentFetced.value
+-              ? Column(
+-                  children: [
+-                    SizedBox(
+-                      height: 200,
+-                      width: 260,
+-                      child: Stack(
+-                        children: [
+-                          Center(
+-                            child: ImageWidget(
+-                              size: 200,
+-                              artist: artistScreenController.artist_,
+-                            ),
+-                          ),
+-                          Align(
+-                            alignment: Alignment.topRight,
+-                            child: Column(
+-                              children: [
+-                                InkWell(
+-                                    onTap: () {
+-                                      final bool add = artistScreenController
+-                                          .isAddedToLibrary.isFalse;
+-                                      artistScreenController
+-                                          .addNremoveFromLibrary(add: add)
+-                                          .then((value) {
+-                                        if (context.mounted) {
+-                                          ScaffoldMessenger.of(context)
+-                                              .showSnackBar(snackbar(
+-                                                  context,
+-                                                  value
+-                                                      ? add
+-                                                          ? "artistBookmarkAddAlert"
+-                                                              .tr
+-                                                          : "artistBookmarkRemoveAlert"
+-                                                              .tr
+-                                                      : "operationFailed".tr,
+-                                                  size: SanckBarSize.MEDIUM));
+-                                        }
+-                                      });
+-                                    },
+-                                    child: Obx(
+-                                      () => artistScreenController
+-                                              .isArtistContentFetced.isFalse
+-                                          ? const SizedBox.shrink()
+-                                          : Icon(artistScreenController
+-                                                  .isAddedToLibrary.isFalse
+-                                              ? Icons.bookmark_add
+-                                              : Icons.bookmark_added),
+-                                    )),
+-                                IconButton(
+-                                    icon: const Icon(
+-                                      Icons.share,
+-                                      size: 20,
+-                                    ),
+-                                    splashRadius: 18,
+-                                    onPressed: () => Share.share(
+-                                        "https://music.youtube.com/channel/${artistScreenController.artist_.browseId}")),
+-                              ],
+-                            ),
+-                          )
+-                        ],
+-                      ),
+-                    ),
+-                    Padding(
+-                      padding: const EdgeInsets.only(top: 10, bottom: 10),
+-                      child: Text(
+-                        artistScreenController.artist_.name,
+-                        style: Theme.of(context).textTheme.titleLarge,
+-                      ),
+-                    ),
+-                    (artistData.containsKey("description") &&
+-                            artistData["description"] != null)
+-                        ? Align(
+-                            alignment: Alignment.centerLeft,
+-                            child: Text(
+-                              "\"${artistData["description"]}\"",
+-                              style: Theme.of(context).textTheme.titleSmall,
+-                            ),
+-                          )
+-                        : SizedBox(
+-                            height: 300,
+-                            child: Center(
+-                              child: Text(
+-                                "artistDesNotAvailable".tr,
+-                                style: Theme.of(context).textTheme.titleSmall,
+-                              ),
+-                            ),
+-                          ),
+-                  ],
+-                )
+-              : const SizedBox.shrink(),
++  double get minExtent => 48;
++
++  @override
++  double get maxExtent => 48;
++
++  @override
++  bool shouldRebuild(_TabsHeader old) =>
++      old.videos != videos || old.hasVideos != hasVideos;
++
++  @override
++  Widget build(
++      BuildContext context, double shrinkOffset, bool overlapsContent) {
++    Widget tab(String label, bool value) {
++      final selected = videos == value;
++      return GestureDetector(
++        onTap: () => onChanged(value),
++        child: Container(
++          margin: const EdgeInsets.only(left: 16, right: 12),
++          alignment: Alignment.center,
++          decoration: BoxDecoration(
++              border: Border(
++                  bottom: BorderSide(
++                      color: selected ? spGreen : Colors.transparent,
++                      width: 3))),
++          child: Text(label,
++              style: TextStyle(
++                  color: selected ? Colors.white : spGrey,
++                  fontSize: 15,
++                  fontWeight: FontWeight.w700)),
+         ),
+-      ),
++      );
++    }
++
++    return Container(
++      color: spBg,
++      child: Row(children: [
++        tab("Music", false),
++        if (hasVideos) tab("Videos", true),
++      ]),
+     );
+   }
+ }
 diff --git a/lib/ui/screens/Artists/artist_screen_controller.dart b/lib/ui/screens/Artists/artist_screen_controller.dart
 index cf2e48a..669dd92 100644
 --- a/lib/ui/screens/Artists/artist_screen_controller.dart
@@ -1992,57 +2867,118 @@ index cf2e48a..669dd92 100644
        "Singles"
      ][navigationRailCurrentIndex.value];
 diff --git a/lib/ui/screens/Artists/artist_screen_v2.dart b/lib/ui/screens/Artists/artist_screen_v2.dart
-index 58b1471..ef1acff 100644
+deleted file mode 100644
+index 58b1471..0000000
 --- a/lib/ui/screens/Artists/artist_screen_v2.dart
-+++ b/lib/ui/screens/Artists/artist_screen_v2.dart
-@@ -35,7 +35,7 @@ class ArtistScreenBN extends StatelessWidget {
-             controller: artistScreenController.tabController!,
-             onTap: artistScreenController.onDestinationSelected,
-             tabs:
++++ /dev/null
+@@ -1,107 +0,0 @@
+-import 'package:flutter/material.dart';
+-import 'package:get/get.dart';
+-
+-import '/ui/screens/Artists/artist_screen.dart' show AboutArtist;
+-import '../../navigator.dart';
+-import '../../widgets/loader.dart';
+-import '../../widgets/separate_tab_item_widget.dart';
+-import 'artist_screen_controller.dart';
+-
+-class ArtistScreenBN extends StatelessWidget {
+-  const ArtistScreenBN(
+-      {super.key, required this.artistScreenController, required this.tag});
+-  final ArtistScreenController artistScreenController;
+-  final String tag;
+-  @override
+-  Widget build(BuildContext context) {
+-    final separatedContent = artistScreenController.sepataredContent;
+-    return Scaffold(
+-      appBar: AppBar(
+-          toolbarHeight: 85,
+-          backgroundColor: Theme.of(context).canvasColor,
+-          leading: Padding(
+-            padding: const EdgeInsets.only(top: 25.0),
+-            child: IconButton(
+-                onPressed: () {
+-                  Get.nestedKey(ScreenNavigationSetup.id)!.currentState!.pop();
+-                },
+-                icon: const Icon(Icons.arrow_back_ios_new)),
+-          ),
+-          elevation: 0,
+-          bottom: TabBar(
+-            splashFactory: NoSplash.splashFactory,
+-            enableFeedback: true,
+-            isScrollable: true,
+-            controller: artistScreenController.tabController!,
+-            onTap: artistScreenController.onDestinationSelected,
+-            tabs:
 -                ["about".tr, "songs".tr, "videos".tr, "albums".tr, "singles".tr]
-+                ["about".tr, "songs".tr, "albums".tr, "singles".tr]
-                     .map((e) => Tab(
-                           text: e,
-                         ))
-@@ -55,7 +55,7 @@ class ArtistScreenBN extends StatelessWidget {
-           controller: artistScreenController.tabController,
-           children: artistScreenController.isArtistContentFetced.isFalse
-               ? List.generate(
+-                    .map((e) => Tab(
+-                          text: e,
+-                        ))
+-                    .toList(),
+-          ),
+-          title: Obx(
+-            () => artistScreenController.isArtistContentFetced.isTrue
+-                ? Padding(
+-                    padding: const EdgeInsets.only(top: 25.0),
+-                    child: Text(artistScreenController.artist_.name,
+-                        style: Theme.of(context).textTheme.titleLarge),
+-                  )
+-                : const SizedBox.shrink(),
+-          )),
+-      body: Obx(
+-        () => TabBarView(
+-          controller: artistScreenController.tabController,
+-          children: artistScreenController.isArtistContentFetced.isFalse
+-              ? List.generate(
 -                  5,
-+                  4,
-                   (index) => const Center(
-                         child: LoadingIndicator(),
-                       ))
-@@ -65,7 +65,7 @@ class ArtistScreenBN extends StatelessWidget {
-                     padding: const EdgeInsets.only(
-                         top: 10, left: 15, right: 5, bottom: 200),
-                   ),
+-                  (index) => const Center(
+-                        child: LoadingIndicator(),
+-                      ))
+-              : [
+-                  AboutArtist(
+-                    artistScreenController: artistScreenController,
+-                    padding: const EdgeInsets.only(
+-                        top: 10, left: 15, right: 5, bottom: 200),
+-                  ),
 -                  ...["Songs", "Videos", "Albums", "Singles"].map(
-+                  ...["Songs", "Albums", "Singles"].map(
-                     (item) {
-                       if (artistScreenController
-                               .isSeparatedArtistContentFetced.isFalse &&
-@@ -86,15 +86,12 @@ class ArtistScreenBN extends StatelessWidget {
-                           title: item,
-                           scrollController: item == "Songs"
-                               ? artistScreenController.songScrollController
+-                    (item) {
+-                      if (artistScreenController
+-                              .isSeparatedArtistContentFetced.isFalse &&
+-                          artistScreenController
+-                                  .navigationRailCurrentIndex.value !=
+-                              0) {
+-                        return const Center(child: LoadingIndicator());
+-                      }
+-                      return Padding(
+-                        padding: const EdgeInsets.only(left: 15.0, right: 5),
+-                        child: SeparateTabItemWidget(
+-                          artistControllerTag: tag,
+-                          hideTitle: true,
+-                          isResultWidget: false,
+-                          items: separatedContent.containsKey(item)
+-                              ? separatedContent[item]['results']
+-                              : [],
+-                          title: item,
+-                          scrollController: item == "Songs"
+-                              ? artistScreenController.songScrollController
 -                              : item == "Videos"
 -                                  ? artistScreenController.videoScrollController
 -                                  : item == "Albums"
-+                              : item == "Albums"
-+                                  ? artistScreenController.albumScrollController
-+                                  : item == "Singles"
-                                       ? artistScreenController
+-                                      ? artistScreenController
 -                                          .albumScrollController
 -                                      : item == "Singles"
 -                                          ? artistScreenController
 -                                              .singlesScrollController
 -                                          : null,
-+                                          .singlesScrollController
-+                                      : null,
-                         ),
-                       );
-                     },
+-                        ),
+-                      );
+-                    },
+-                  )
+-                ],
+-        ),
+-      ),
+-    );
+-  }
+-}
 diff --git a/lib/ui/screens/Home/home_screen_controller.dart b/lib/ui/screens/Home/home_screen_controller.dart
 index 225919c..8b6168a 100644
 --- a/lib/ui/screens/Home/home_screen_controller.dart
@@ -5729,3 +6665,78 @@ index ee65689..a7a8b0c 100644
              child: SizedBox(width: size, height: size, child: w));
    }
  }
+diff --git a/lib/services/music_service.dart b/lib/services/music_service.dart
+index 74487d7..199fc03 100644
+--- a/lib/services/music_service.dart
++++ b/lib/services/music_service.dart
+@@ -812,6 +812,8 @@ class MusicServices extends getx.GetxService {
+         : null;
+ 
+     artist['thumbnails'] = nav(header, thumbnails);
++    artist['monthlyListeners'] =
++        nav(header, ['monthlyListenerCount', 'runs', 0, 'text']);
+ 
+     artist.addAll(parseArtistContents(results));
+     return artist;
+diff --git a/lib/services/nav_parser.dart b/lib/services/nav_parser.dart
+index 3594d62..80def2b 100644
+--- a/lib/services/nav_parser.dart
++++ b/lib/services/nav_parser.dart
+@@ -468,6 +468,29 @@ String? getTabBrowseId(Map<String, dynamic> watchNextRenderer, int tabId) {
+ ///Parse playlist songs, Also used in Album Song parsing
+ ///
+ ///[dynamic album,dynamic artists] used in Album case
++/// Play count text ("12M plays") of each song in an artist's top songs.
++Map<String, String> parsePlayCounts(List<dynamic> results) {
++  final plays = <String, String>{};
++  for (final result in results) {
++    final data = result['musicResponsiveListItemRenderer'];
++    final videoId = nav(data, ['playlistItemData', 'videoId']);
++    if (videoId == null) continue;
++    for (var i = 1; i < (data['flexColumns']?.length ?? 0); i++) {
++      final text = nav(data, [
++        'flexColumns',
++        i,
++        'musicResponsiveListItemFlexColumnRenderer',
++        'text',
++        'runs',
++        0,
++        'text'
++      ]);
++      if (text is String && text.endsWith('plays')) plays[videoId] = text;
++    }
++  }
++  return plays;
++}
++
+ List<dynamic> parsePlaylistItems(List<dynamic> results,
+     {List<List<dynamic>>? menuEntries,
+     dynamic thumbnailsM,
+@@ -921,6 +944,7 @@ Map<String, dynamic> parseArtistContents(List results) {
+ 
+       final contentList = nav(result, ['musicShelfRenderer', 'contents']);
+       final content = parsePlaylistItems(contentList);
++      navigationEndpointsNContent['Plays'] = parsePlayCounts(contentList);
+ 
+       if (browseEndpoint == null) {
+         navigationEndpointsNContent[title] = {"content": content};
+@@ -962,10 +986,18 @@ Map<String, dynamic> parseArtistContents(List results) {
+         content = contentList
+             .map((album) => parseAlbum(album['musicTwoRowItemRenderer']))
+             .toList();
+-      } else if (title == "Singles") {
++      } else if (title.toString().startsWith("Singles")) {
+         content = contentList
+             .map((single) => parseSingle(single['musicTwoRowItemRenderer']))
+             .toList();
++      } else if (title.toString().contains("also like")) {
++        navigationEndpointsNContent['Related'] = {
++          'content': contentList
++              .map((artist) => parseRelatedArtist(
++                  Map<String, dynamic>.from(artist['musicTwoRowItemRenderer'])))
++              .toList()
++        };
++        continue;
+       }
+ 
+       if (browseEndpoint != null) {
