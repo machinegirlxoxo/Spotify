@@ -30,7 +30,7 @@ index e94b013..7c8b7ac 100644
      if (!offlineReplacementUrl &&
          (await Hive.openBox("SongsCache")).containsKey(songId)) {
 diff --git a/lib/services/spotify_service.dart b/lib/services/spotify_service.dart
-index 2aee6b4..db8ba0e 100644
+index 2aee6b4..b958259 100644
 --- a/lib/services/spotify_service.dart
 +++ b/lib/services/spotify_service.dart
 @@ -3,6 +3,7 @@ import 'dart:convert';
@@ -80,7 +80,109 @@ index 2aee6b4..db8ba0e 100644
    final _gqlPool = _Pool(6);
    final _dbLock = _Lock();
  
-@@ -334,10 +351,22 @@ class SpotifyService extends GetxService {
+@@ -162,44 +179,65 @@ class SpotifyService extends GetxService {
+     }
+   }
+ 
+-  Future<String> _fetchToken() async {
+-    // 1. TOTP secret (rotated by Spotify, kept up to date by the community)
+-    final gist = await _dio.get(_nuanceUrl);
+-    if (gist.statusCode != 200) {
+-      throw SpotifyException(503, 'Could not fetch TOTP secret');
+-    }
+-    final files = (gist.data is String ? jsonDecode(gist.data) : gist.data)['files'] as Map;
+-    final nuances = jsonDecode((files.values.first as Map)['content'] as String) as List;
+-    nuances.sort((a, b) => (a['v'] as int).compareTo(b['v'] as int));
+-    final nuance = nuances.last;
+-
+-    // 2. Spotify server time
+-    final t = await _dio.get('https://open.spotify.com/api/server-time');
+-    final tData = t.data is String ? jsonDecode(t.data) : t.data;
+-    final serverTime = (tData['serverTime'] as num).toInt();
+-
+-    // 3. TOTP + sp_dc cookie -> web player access token
+-    final totp = _totp(nuance['s'] as String, serverTime);
+-    final res = await _dio.get('https://open.spotify.com/api/token',
+-        queryParameters: {
+-          'reason': 'transport',
+-          'productType': 'web-player',
+-          'totp': totp,
+-          'totpServer': totp,
+-          'totpVer': nuance['v'],
+-        },
+-        options: Options(headers: {'Cookie': 'sp_dc=$_spDc'}));
+-    if (res.statusCode != 200) {
+-      throw SpotifyException(res.statusCode ?? 0, 'Token request failed: ${res.data}');
++  /// Latest TOTP secret from the community gist. If it can't be fetched or
++  /// read, falls back to the last one that worked.
++  Future<Map> _latestNuance() async {
++    try {
++      final gist = await _dio.get(_nuanceUrl);
++      if (gist.statusCode != 200) {
++        throw SpotifyException(503, 'Could not fetch TOTP secret');
++      }
++      final files = (gist.data is String ? jsonDecode(gist.data) : gist.data)['files'] as Map;
++      final nuances = jsonDecode((files.values.first as Map)['content'] as String) as List;
++      nuances.sort((a, b) => (a['v'] as int).compareTo(b['v'] as int));
++      return nuances.last as Map;
++    } catch (_) {
++      final cached = _data['nuance'];
++      if (cached is Map) return cached;
++      rethrow;
+     }
+-    final d = res.data is String ? jsonDecode(res.data) : res.data;
+-    if (d['isAnonymous'] == true || (d['accessToken'] ?? '').toString().isEmpty) {
+-      await logout();
+-      throw SpotifyException(401, 'Session expired, please log in again');
++  }
++
++  Future<String> _fetchToken() async {
++    // Try the secret that last worked. If Spotify rejects it, it may have been
++    // rotated, so fetch the latest one and try once more.
++    final cached = _data['nuance'];
++    var nuance = cached is Map ? cached : await _latestNuance();
++    for (var attempt = 0; attempt < 2; attempt++) {
++      if (attempt > 0) nuance = await _latestNuance();
++
++      final t = await _dio.get('https://open.spotify.com/api/server-time');
++      final tData = t.data is String ? jsonDecode(t.data) : t.data;
++      final serverTime = (tData['serverTime'] as num).toInt();
++
++      // TOTP + sp_dc cookie -> web player access token
++      final totp = _totp(nuance['s'] as String, serverTime);
++      final res = await _dio.get('https://open.spotify.com/api/token',
++          queryParameters: {
++            'reason': 'transport',
++            'productType': 'web-player',
++            'totp': totp,
++            'totpServer': totp,
++            'totpVer': nuance['v'],
++          },
++          options: Options(headers: {'Cookie': 'sp_dc=$_spDc'}));
++      final code = res.statusCode ?? 0;
++      if (code == 400 || code == 401 || code == 403) continue;
++      if (code != 200) {
++        throw SpotifyException(code, 'Token request failed: ${res.data}');
++      }
++      final d = res.data is String ? jsonDecode(res.data) : res.data;
++      if (d['isAnonymous'] == true || (d['accessToken'] ?? '').toString().isEmpty) {
++        continue;
++      }
++      _save({'nuance': nuance});
++      _accessToken = d['accessToken'];
++      _tokenExpiry = ((d['accessTokenExpirationTimestampMs'] ?? 0) as num).toInt() - 60000;
++      return _accessToken!;
+     }
+-    _accessToken = d['accessToken'];
+-    _tokenExpiry = ((d['accessTokenExpirationTimestampMs'] ?? 0) as num).toInt() - 60000;
+-    return _accessToken!;
++    // Keep the cookie: a rejection doesn't prove the session has expired.
++    throw SpotifyException(401,
++        'Spotify rejected the login. Try again later, or log out and log in again in Settings.');
+   }
+ 
+   String _totp(String secret, int serverTimeSec) {
+@@ -334,10 +372,22 @@ class SpotifyService extends GetxService {
          .toList();
      int ms = 0;
      ms = (data['duration']?['totalMilliseconds'] ?? data['durationMs'] ?? 0) as int;
@@ -103,7 +205,7 @@ index 2aee6b4..db8ba0e 100644
        'durationMs': ms,
        'local': '$u'.contains(':local:'),
      };
-@@ -394,8 +423,45 @@ class SpotifyService extends GetxService {
+@@ -394,8 +444,45 @@ class SpotifyService extends GetxService {
        );
  
    // --------------------------------------------------------------- import --
@@ -150,7 +252,7 @@ index 2aee6b4..db8ba0e 100644
      isImporting.value = true;
      progress.value = 0;
      try {
-@@ -403,7 +469,10 @@ class SpotifyService extends GetxService {
+@@ -403,7 +490,10 @@ class SpotifyService extends GetxService {
        await _refreshHashes();
        final libs = await Future.wait([
          _library('Playlists'),
@@ -162,7 +264,7 @@ index 2aee6b4..db8ba0e 100644
          _library('Albums').catchError((e) {
            printERROR('Spotify albums fetch failed: $e');
            return <Map>[];
-@@ -420,80 +489,191 @@ class SpotifyService extends GetxService {
+@@ -420,80 +510,191 @@ class SpotifyService extends GetxService {
            .where((w) => '${w['__typename']}'.contains('Album') && w['data'] is Map)
            .toList();
  
@@ -288,7 +390,9 @@ index 2aee6b4..db8ba0e 100644
 -        await _importTrackList('LIBSP_liked', 'Spotify Liked Songs', liked, null);
 -        tick('Liked Songs');
 -      });
--
++      final heavy = <Future<void> Function()>[];
++      final light = <Future<void> Function()>[];
+ 
 -      for (final w in playlists) {
 -        jobs.add(() async {
 -          final data = w['data'] as Map;
@@ -309,9 +413,6 @@ index 2aee6b4..db8ba0e 100644
 -          final tracks = await _playlistTracks(id);
 -          await _importTrackList('LIBSP_$id', name, tracks, cover);
 -          tick(name);
-+      final heavy = <Future<void> Function()>[];
-+      final light = <Future<void> Function()>[];
-+
 +      if (likedMissing) {
 +        heavy.add(() async {
 +          final liked = await _likedTracks();
@@ -408,7 +509,7 @@ index 2aee6b4..db8ba0e 100644
        return null;
      } on SpotifyException catch (e) {
        return e.message;
-@@ -504,27 +684,41 @@ class SpotifyService extends GetxService {
+@@ -504,27 +705,41 @@ class SpotifyService extends GetxService {
      }
    }
  
@@ -448,13 +549,13 @@ index 2aee6b4..db8ba0e 100644
 +    final l = Get.find<LibraryAlbumsController>().libraryAlbums;
 +    if (!l.any((e) => e.browseId == a.browseId)) l.add(a);
 +  }
-+
+ 
 +  void _pushArtist(Artist a) {
 +    if (!Get.isRegistered<LibraryArtistsController>()) return;
 +    final l = Get.find<LibraryArtistsController>().libraryArtists;
 +    if (!l.any((e) => e.browseId == a.browseId)) l.add(a);
 +  }
- 
++
 +  /// Bumped every time a Spotify playlist is written, so an open playlist
 +  /// screen can reload its songs while the import is still running.
 +  final playlistRevision = 0.obs;
@@ -469,7 +570,7 @@ index 2aee6b4..db8ba0e 100644
      // Hive boxes are opened/closed by name, so keep the writes one at a time.
      await _dbLock.synchronized(() async {
        final listBox = await Hive.openBox(playlistId);
-@@ -540,25 +734,106 @@ class SpotifyService extends GetxService {
+@@ -540,25 +755,106 @@ class SpotifyService extends GetxService {
        final firstThumbnail =
            thumbnails is List && thumbnails.isNotEmpty ? thumbnails.first : null;
        final existingCover = firstThumbnail is Map &&
@@ -590,7 +691,7 @@ index 2aee6b4..db8ba0e 100644
    }
  
    Future<MediaItem?> _matchTrack(Map t) async {
-@@ -582,31 +857,137 @@ class SpotifyService extends GetxService {
+@@ -582,31 +878,137 @@ class SpotifyService extends GetxService {
      }
    }
  
@@ -645,11 +746,8 @@ index 2aee6b4..db8ba0e 100644
        await box.close();
      });
 +    return album;
-   }
- 
--  Future<void> _importArtist(String name) async {
--    final res = await _matchPool.run(() =>
--        Get.find<MusicServices>().search(name, filter: 'artists', limit: 3));
++  }
++
 +  /// Same for artists: added from Spotify's data, matched when opened
 +  /// ([resolveArtist]).
 +  Future<Artist?> _importArtist(_SpItem a) async {
@@ -699,8 +797,11 @@ index 2aee6b4..db8ba0e 100644
 +      if (!l.any((e) => e.browseId == real.browseId)) l.add(real);
 +    }
 +    return real;
-+  }
-+
+   }
+ 
+-  Future<void> _importArtist(String name) async {
+-    final res = await _matchPool.run(() =>
+-        Get.find<MusicServices>().search(name, filter: 'artists', limit: 3));
 +  /// Finds the real YouTube Music artist for an `SP:` artist, swaps it into
 +  /// the library and returns it (null when nothing matches).
 +  Future<Artist?> resolveArtist(String id) async {
