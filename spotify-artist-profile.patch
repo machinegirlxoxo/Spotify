@@ -25,7 +25,7 @@ index 7c8b7ac..09dfbe7 100644
        androidStopForegroundOnPause: true,
      ),
 diff --git a/lib/services/spotify_service.dart b/lib/services/spotify_service.dart
-index db8ba0e..d68f555 100644
+index db8ba0e..2aa779f 100644
 --- a/lib/services/spotify_service.dart
 +++ b/lib/services/spotify_service.dart
 @@ -6,7 +6,7 @@ import 'package:audio_service/audio_service.dart';
@@ -60,7 +60,7 @@ index db8ba0e..d68f555 100644
      _save({'spDc': '', 'skipped': stayLoggedOut});
      _accessToken = null;
      _tokenExpiry = 0;
-@@ -422,6 +431,153 @@ class SpotifyService extends GetxService {
+@@ -422,6 +431,289 @@ class SpotifyService extends GetxService {
          },
        );
  
@@ -178,6 +178,142 @@ index db8ba0e..d68f555 100644
 +    return wanted.map(_spotifyItem).toList();
 +  }
 +
++  // --------------------------------------------------------------- search --
++  /// Spotify search, in the same shape as the YouTube Music results.
++  Future<Map<String, dynamic>> search(String term, {int limit = 30}) async {
++    await _ensureHashes();
++    final r = await _gql('searchDesktop', {
++      'searchTerm': term,
++      'offset': 0,
++      'limit': limit,
++      'numberOfTopResults': 5,
++      'includeAudiobooks': false,
++      'includeArtistHasConcertsField': false,
++      'includePreReleases': false,
++      'includeLocalConcertsField': false,
++      'includeAuthors': false,
++    });
++    final s = r['data']?['searchV2'];
++    if (s == null) throw SpotifyException(500, 'Invalid search response');
++    List items(String a, [String? b]) =>
++        ((s[a] ?? (b == null ? null : s[b]))?['items'] as List?) ?? [];
++
++    final tracks = <Map>[
++      for (final e in items('tracksV2', 'tracks'))
++        if (_trackFrom(e['item']?['data'] ?? e['data']) case final Map t) t
++    ];
++    final artists = <Artist>[
++      for (final e in items('artists'))
++        if (e['data']?['uri'] != null)
++          Artist(
++              browseId: 'SP:artist:${e['data']['uri']}',
++              name: '${e['data']['profile']?['name']}',
++              thumbnailUrl:
++                  _firstSource(e['data']['visuals']?['avatarImage']) ??
++                      Playlist.thumbPlaceholderUrl)
++    ];
++    final albums = <Album>[
++      for (final e in items('albumsV2', 'albums'))
++        if (e['data']?['uri'] != null)
++          Album(
++              title: '${e['data']['name']}',
++              browseId: 'SP:album:${e['data']['uri']}',
++              artists: [
++                for (final a in (e['data']['artists']?['items'] as List? ?? []))
++                  {'name': a['profile']?['name']}
++              ],
++              description: 'Album',
++              thumbnailUrl: _firstSource(e['data']['coverArt']) ??
++                  Playlist.thumbPlaceholderUrl)
++    ];
++    final playlists = <Playlist>[
++      for (final e in items('playlists'))
++        if (e['data']?['uri'] != null)
++          Playlist(
++              title: '${e['data']['name']}',
++              playlistId: 'SP:${e['data']['uri']}',
++              description: 'Spotify',
++              thumbnailUrl:
++                  _coverOf(e['data']) ?? Playlist.thumbPlaceholderUrl)
++    ];
++    final songs = await playableItems(tracks);
++    return {
++      if (songs.isNotEmpty) 'Songs': songs,
++      if (artists.isNotEmpty) 'Artists': artists,
++      if (albums.isNotEmpty) 'Albums': albums,
++      if (playlists.isNotEmpty) 'Featured playlists': playlists,
++    };
++  }
++
++  // -------------------------------------------------------- library order --
++  DateTime _orderAt = DateTime.fromMillisecondsSinceEpoch(0);
++
++  /// Saves the position of every playlist, album and artist as the Spotify
++  /// account lists them, keyed by the ids the app's library uses.
++  Future<void> syncLibraryOrder({bool force = false}) async {
++    if (!isLoggedIn.value) return;
++    if (!force && DateTime.now().difference(_orderAt).inMinutes < 5) return;
++    _orderAt = DateTime.now();
++    try {
++      await _ensureHashes();
++      final uris = <String>[];
++      var offset = 0;
++      while (true) {
++        final r = await _gql('libraryV3', {
++          'filters': [],
++          'order': null,
++          'textFilter': '',
++          'features': ['LIKED_SONGS', 'YOUR_EPISODES_V2', 'PRERELEASES', 'EVENTS'],
++          'limit': 50,
++          'offset': offset,
++          'flatten': true,
++          'expandedFolders': [],
++          'folderUri': null,
++          'includeFoldersWhenFlattening': false,
++        });
++        final lib = r['data']?['me']?['libraryV3'];
++        final items = lib?['items'] as List? ?? [];
++        for (final e in items) {
++          uris.add('${e['item']?['_uri'] ?? e['item']?['data']?['uri'] ?? ''}');
++        }
++        offset += 50;
++        if (items.isEmpty || offset >= (lib?['totalCount'] ?? 0)) break;
++      }
++      if (uris.isEmpty) return;
++      final meta = await Hive.openBox('SpotifyMeta');
++      final order = <String, int>{};
++      for (var i = 0; i < uris.length; i++) {
++        final uri = uris[i];
++        if (uri.endsWith(':collection')) {
++          order['LIBSP_liked'] = i;
++        } else if (uri.contains(':playlist:')) {
++          order['LIBSP_${uri.split(':').last}'] = i;
++        } else if (uri.contains(':album:') || uri.contains(':artist:')) {
++          final kind = uri.contains(':album:') ? 'album' : 'artist';
++          order['SP:$kind:$uri'] = i;
++          final matched = meta.get('$kind:$uri');
++          if (matched != null) order['$matched'] = i;
++        }
++      }
++      await _box.put('spotifyOrder', order);
++      libraryOrderRevision.value++;
++    } catch (e) {
++      _orderAt = DateTime.fromMillisecondsSinceEpoch(0);
++      printERROR('Spotify library order failed: $e');
++    }
++  }
++
++  /// Keeps an item's place when its `SP:` id is swapped for a YouTube one.
++  Future<void> _moveOrder(String from, String to) async {
++    for (final key in ['spotifyOrder', 'playlistLastPlayed']) {
++      final map = Map.from(_box.get(key) ?? {});
++      if (map[from] == null) continue;
++      map[to] = map[from];
++      await _box.put(key, map);
++    }
++    libraryOrderRevision.value++;
++  }
++
 +  // ------------------------------------------------------------ home feed --
 +  Map? _home;
 +  DateTime _homeAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -214,6 +350,30 @@ index db8ba0e..d68f555 100644
    // --------------------------------------------------------------- import --
    /// Text of the last finished sync (shown in a snackbar).
    String lastSummary = 'Spotify sync done';
+@@ -467,6 +759,7 @@ class SpotifyService extends GetxService {
+     try {
+       status.value = 'Reading your Spotify library…';
+       await _refreshHashes();
++      await syncLibraryOrder(force: true);
+       final libs = await Future.wait([
+         _library('Playlists'),
+         _library('Artists').catchError((e) {
+@@ -948,6 +1241,7 @@ class SpotifyService extends GetxService {
+     });
+     final meta = await Hive.openBox('SpotifyMeta');
+     await meta.put(id.substring(3), real.browseId);
++    await _moveOrder(id, real.browseId);
+     if (Get.isRegistered<LibraryAlbumsController>()) {
+       final l = Get.find<LibraryAlbumsController>().libraryAlbums;
+       l.removeWhere((e) => e.browseId == id);
+@@ -982,6 +1276,7 @@ class SpotifyService extends GetxService {
+     });
+     final meta = await Hive.openBox('SpotifyMeta');
+     await meta.put(id.substring(3), real.browseId);
++    await _moveOrder(id, real.browseId);
+     if (Get.isRegistered<LibraryArtistsController>()) {
+       final l = Get.find<LibraryArtistsController>().libraryArtists;
+       l.removeWhere((e) => e.browseId == id);
 diff --git a/lib/ui/navigator.dart b/lib/ui/navigator.dart
 index 3e1119d..7901eff 100644
 --- a/lib/ui/navigator.dart
@@ -236,12 +396,49 @@ index 3e1119d..7901eff 100644
                        ),
                    settings: settings,
                    customTransition: ContentFadeTransition(),
+diff --git a/lib/ui/screens/Album/album_header.dart b/lib/ui/screens/Album/album_header.dart
+index 1546b04..32319ee 100644
+--- a/lib/ui/screens/Album/album_header.dart
++++ b/lib/ui/screens/Album/album_header.dart
+@@ -1,3 +1,4 @@
++import '/ui/screens/Library/library_controller.dart';
+ import 'package:audio_service/audio_service.dart';
+ import 'package:cached_network_image/cached_network_image.dart';
+ import 'package:flutter/material.dart';
+@@ -170,6 +171,8 @@ class AlbumHeader extends StatelessWidget {
+                   if (controller.songList.isEmpty) return;
+                   final songs = List<MediaItem>.from(controller.songList);
+                   if (spShufflePlay.isTrue) songs.shuffle();
++                  Get.find<LibraryPlaylistsController>()
++                      .markPlayed(album.browseId);
+                   player.playPlayListSong(songs, 0,
+                       playfrom: PlaylingFrom(
+                           name: album.title, type: PlaylingFromType.ALBUM));
+diff --git a/lib/ui/screens/Album/album_screen.dart b/lib/ui/screens/Album/album_screen.dart
+index 4d5b63f..902e168 100644
+--- a/lib/ui/screens/Album/album_screen.dart
++++ b/lib/ui/screens/Album/album_screen.dart
+@@ -1,3 +1,4 @@
++import '/ui/screens/Library/library_controller.dart';
+ import 'package:audio_service/audio_service.dart';
+ import 'package:cached_network_image/cached_network_image.dart';
+ import 'package:flutter/material.dart';
+@@ -184,6 +185,9 @@ class AlbumScreen extends StatelessWidget {
+                                     const EdgeInsets.only(left: 20.0, right: 5),
+                                 child: SongListTile(
+                                     onTap: () {
++                                      Get.find<LibraryPlaylistsController>()
++                                          .markPlayed(albumController
++                                              .album.value.browseId);
+                                       playerController.playPlayListSong(
+                                           List<MediaItem>.from(
+                                               albumController.songList),
 diff --git a/lib/ui/screens/Artists/spotify_artist_screen.dart b/lib/ui/screens/Artists/spotify_artist_screen.dart
 new file mode 100644
-index 0000000..108ee39
+index 0000000..1ce918a
 --- /dev/null
 +++ b/lib/ui/screens/Artists/spotify_artist_screen.dart
-@@ -0,0 +1,629 @@
+@@ -0,0 +1,635 @@
 +import 'package:cached_network_image/cached_network_image.dart';
 +import 'package:flutter/material.dart';
 +import 'package:get/get.dart';
@@ -828,7 +1025,8 @@ index 0000000..108ee39
 +
 +/// Bottom sheet with the songs of an album or playlist.
 +void showSpotifyTracks(BuildContext context, String title, String? cover,
-+    Future<List<Map>> Function() load) {
++    Future<List<Map>> Function() load,
++    {String? libraryId}) {
 +  final future = load();
 +  showModalBottomSheet(
 +      context: context,
@@ -863,6 +1061,11 @@ index 0000000..108ee39
 +                              style: const TextStyle(color: _grey)),
 +                          onTap: () {
 +                            Navigator.of(context).pop();
++                            if (libraryId != null &&
++                                Get.isRegistered<LibraryPlaylistsController>()) {
++                              Get.find<LibraryPlaylistsController>()
++                                  .markPlayed(libraryId);
++                            }
 +                            _play(tracks, i);
 +                          },
 +                        ),
@@ -898,6 +1101,238 @@ index 4f8d937..0b2290f 100644
                  ],
                ),
              ),
+diff --git a/lib/ui/screens/Library/library_combined.dart b/lib/ui/screens/Library/library_combined.dart
+index c500cd6..9d7c9be 100644
+--- a/lib/ui/screens/Library/library_combined.dart
++++ b/lib/ui/screens/Library/library_combined.dart
+@@ -1,6 +1,7 @@
+ import 'package:flutter/material.dart';
+ import 'package:get/get.dart';
+ 
++import '../../../services/spotify_service.dart';
+ import '../../widgets/create_playlist_dialog.dart';
+ import '../../widgets/library_search_overlay.dart';
+ import 'library.dart';
+@@ -198,6 +199,14 @@ class CombinedLibraryController extends GetxController {
+   final query = ''.obs;
+   final textController = TextEditingController();
+ 
++  @override
++  void onInit() {
++    super.onInit();
++    if (Get.isRegistered<SpotifyService>()) {
++      Get.find<SpotifyService>().syncLibraryOrder();
++    }
++  }
++
+   /// Opens the full-screen "Search Your Library" page
+   /// (back arrow + grey field, "Find your favorites" while empty).
+   void openSearch(BuildContext context) {
+diff --git a/lib/ui/screens/Library/library_controller.dart b/lib/ui/screens/Library/library_controller.dart
+index feac912..ba30b65 100644
+--- a/lib/ui/screens/Library/library_controller.dart
++++ b/lib/ui/screens/Library/library_controller.dart
+@@ -208,6 +208,9 @@ class LibrarySongsController extends GetxController {
+   }
+ }
+ 
++/// Bumped when the order of the combined library list changes.
++final libraryOrderRevision = 0.obs;
++
+ class LibraryPlaylistsController extends GetxController
+     with GetTickerProviderStateMixin {
+   late AnimationController controller;
+@@ -299,6 +302,7 @@ class LibraryPlaylistsController extends GetxController
+     final lp = _lastPlayedMap();
+     lp[playlistId] = DateTime.now().millisecondsSinceEpoch;
+     Hive.box("AppPrefs").put("playlistLastPlayed", lp);
++    libraryOrderRevision.value++;
+     final current = libraryPlaylists.toList();
+     if (current.any((e) => e.playlistId == playlistId)) {
+       libraryPlaylists.value = _recentsFirst(current);
+diff --git a/lib/ui/screens/Playlist/playlist_screen.dart b/lib/ui/screens/Playlist/playlist_screen.dart
+index a29777c..22a2cb5 100644
+--- a/lib/ui/screens/Playlist/playlist_screen.dart
++++ b/lib/ui/screens/Playlist/playlist_screen.dart
+@@ -525,6 +525,7 @@ class PlaylistScreen extends StatelessWidget {
+                                     const EdgeInsets.only(left: 0, right: 0),
+                                 child: SongListTile(
+                                   onTap: () {
++                                    playlistController.markPlayed();
+                                     playerController.playPlayListSong(
+                                         List<MediaItem>.from(
+                                             playlistController.songList),
+diff --git a/lib/ui/screens/Search/search_result_screen_controller.dart b/lib/ui/screens/Search/search_result_screen_controller.dart
+index eda5917..be633e5 100644
+--- a/lib/ui/screens/Search/search_result_screen_controller.dart
++++ b/lib/ui/screens/Search/search_result_screen_controller.dart
+@@ -5,6 +5,7 @@ import 'package:harmonymusic/ui/screens/Settings/settings_screen_controller.dart
+ import '../../../utils/helper.dart';
+ import '../Home/home_screen_controller.dart';
+ import '/services/music_service.dart';
++import '/services/spotify_service.dart';
+ import '/ui/widgets/sort_widget.dart';
+ 
+ class SearchResultScreenController extends GetxController
+@@ -20,6 +21,7 @@ class SearchResultScreenController extends GetxController
+   final railitemHeight = Get.size.height.obs;
+   final additionalParamNext = {};
+   bool continuationInProgress = false;
++  bool fromSpotify = false;
+   TabController? tabController;
+   bool isTabTransitionReversed = false;
+   //ScrollContollers List
+@@ -40,7 +42,7 @@ class SearchResultScreenController extends GetxController
+ 
+     isTabTransitionReversed = value > navigationRailCurrentIndex.value;
+ 
+-    isSeparatedResultContentFetced.value = false;
++    isSeparatedResultContentFetced.value = fromSpotify;
+     navigationRailCurrentIndex.value = value;
+ 
+     if (tabController != null && !ignoreTabCommand) {
+@@ -48,6 +50,7 @@ class SearchResultScreenController extends GetxController
+     }
+ 
+     if (value > 0 &&
++        !fromSpotify &&
+         (!separatedResultContent.containsKey(railItems[value - 1]) ||
+             separatedResultContent[railItems[value - 1]].isEmpty)) {
+       final tabName = railItems[value - 1];
+@@ -96,7 +99,23 @@ class SearchResultScreenController extends GetxController
+     final args = Get.arguments;
+     if (args != null) {
+       queryString.value = args;
+-      resultContent.value = await musicServices.search(args);
++      final bottomNav =
++          Get.find<SettingsScreenController>().isBottomNavBarEnabled.isTrue;
++      final sp = Get.isRegistered<SpotifyService>()
++          ? Get.find<SpotifyService>()
++          : null;
++      // only the mobile result screen can open Spotify albums / playlists
++      if (bottomNav && sp != null && sp.isLoggedIn.value) {
++        try {
++          resultContent.value = await sp.search(args);
++          fromSpotify = true;
++        } catch (e) {
++          printERROR('Spotify search failed: $e');
++        }
++      }
++      if (!fromSpotify) {
++        resultContent.value = await musicServices.search(args);
++      }
+       final allKeys = resultContent.keys.where((element) => ([
+             "Songs",
+             "Albums",
+@@ -121,7 +140,8 @@ class SearchResultScreenController extends GetxController
+           Get.find<SettingsScreenController>().isBottomNavBarEnabled.isTrue) {
+         // assiging init val
+         for (var element in railItems) {
+-          separatedResultContent[element] = [];
++          separatedResultContent[element] =
++              fromSpotify ? resultContent[element] : [];
+         }
+ 
+         //tab controller for v2
+diff --git a/lib/ui/screens/Search/search_result_screen_v2.dart b/lib/ui/screens/Search/search_result_screen_v2.dart
+index c1d4cff..bdc1053 100644
+--- a/lib/ui/screens/Search/search_result_screen_v2.dart
++++ b/lib/ui/screens/Search/search_result_screen_v2.dart
+@@ -6,7 +6,9 @@ import 'package:hive/hive.dart';
+ import '../../../models/album.dart';
+ import '../../../models/artist.dart';
+ import '../../../models/playlist.dart';
++import '../../../services/spotify_service.dart';
+ import '../../navigator.dart';
++import '../Artists/spotify_artist_screen.dart';
+ import '../../widgets/image_widget.dart';
+ import '../../widgets/loader.dart';
+ import '../Library/library_controller.dart';
+@@ -242,13 +244,32 @@ class _AllResults extends StatelessWidget {
+ void _openArtist(Artist a) => Get.toNamed(ScreenNavigationSetup.artistScreen,
+     id: ScreenNavigationSetup.id, arguments: [false, a]);
+ 
+-void _openAlbum(Album a) => Get.toNamed(ScreenNavigationSetup.albumScreen,
+-    id: ScreenNavigationSetup.id, arguments: (a, a.browseId));
++void _openAlbum(Album a) {
++  if (a.browseId.startsWith('SP:')) {
++    final id = a.browseId.split(':').last;
++    showSpotifyTracks(
++        Get.context!,
++        a.title,
++        a.thumbnailUrl,
++        () => Get.find<SpotifyService>().albumTracks(id, a.thumbnailUrl),
++        libraryId: a.browseId);
++    return;
++  }
++  Get.toNamed(ScreenNavigationSetup.albumScreen,
++      id: ScreenNavigationSetup.id, arguments: (a, a.browseId));
++}
+ 
+-void _openPlaylist(Playlist p) => Get.toNamed(
+-    ScreenNavigationSetup.playlistScreen,
+-    id: ScreenNavigationSetup.id,
+-    arguments: [p, p.playlistId]);
++void _openPlaylist(Playlist p) {
++  if (p.playlistId.startsWith('SP:')) {
++    final id = p.playlistId.split(':').last;
++    showSpotifyTracks(Get.context!, p.title, p.thumbnailUrl,
++        () => Get.find<SpotifyService>().playlistTracks(id),
++        libraryId: 'LIBSP_$id');
++    return;
++  }
++  Get.toNamed(ScreenNavigationSetup.playlistScreen,
++      id: ScreenNavigationSetup.id, arguments: [p, p.playlistId]);
++}
+ 
+ String _albumArtist(Album a) {
+   final list = a.artists;
+diff --git a/lib/ui/screens/Search/search_screen_controller.dart b/lib/ui/screens/Search/search_screen_controller.dart
+index 45ed015..a0fbab6 100644
+--- a/lib/ui/screens/Search/search_screen_controller.dart
++++ b/lib/ui/screens/Search/search_screen_controller.dart
+@@ -8,6 +8,7 @@ import 'package:hive/hive.dart';
+ import '/models/media_Item_builder.dart';
+ import '/utils/app_link_controller.dart' show ProcessLink;
+ import '/services/music_service.dart';
++import '/services/spotify_service.dart';
+ 
+ class SearchScreenController extends GetxController with ProcessLink {
+   final textInputController = TextEditingController();
+@@ -102,6 +103,12 @@ class SearchScreenController extends GetxController with ProcessLink {
+     isSearchMode.value = false;
+   }
+ 
++  SpotifyService? get _spotify {
++    if (!Get.isRegistered<SpotifyService>()) return null;
++    final sp = Get.find<SpotifyService>();
++    return sp.isLoggedIn.value ? sp : null;
++  }
++
+   Future<void> onChanged(String text) async {
+     if(text.contains("https://")){
+       urlPasted.value = true; 
+@@ -109,6 +116,11 @@ class SearchScreenController extends GetxController with ProcessLink {
+     }
+     urlPasted.value = false;
+     _searchSongsDebounced(text);
++    if (_spotify != null) {
++      // no YouTube suggestions: the row just opens all results
++      suggestionList.value = [text];
++      return;
++    }
+     suggestionList.value = await musicServices.getSearchSuggestion(text);
+   }
+ 
+@@ -125,7 +137,7 @@ class SearchScreenController extends GetxController with ProcessLink {
+     _songDebounce = Timer(const Duration(milliseconds: 400), () async {
+       _lastSongQuery = query;
+       try {
+-        final res =
++        final res = await _spotify?.search(query, limit: 20) ??
+             await musicServices.search(query, filter: 'songs', limit: 20);
+         // ignore stale responses
+         if (_lastSongQuery != query) return;
 diff --git a/lib/ui/screens/Settings/settings_screen.dart b/lib/ui/screens/Settings/settings_screen.dart
 index 99f02d1..39bb4c2 100644
 --- a/lib/ui/screens/Settings/settings_screen.dart
@@ -911,12 +1346,52 @@ index 99f02d1..39bb4c2 100644
                            style: Theme.of(context).textTheme.titleLarge,
                          ),
                          Text(settingsController.currentVersion,
+diff --git a/lib/ui/widgets/library_search_overlay.dart b/lib/ui/widgets/library_search_overlay.dart
+index 59e21f0..c177c68 100644
+--- a/lib/ui/widgets/library_search_overlay.dart
++++ b/lib/ui/widgets/library_search_overlay.dart
+@@ -108,6 +108,7 @@ class _LayerState extends State<_Layer> {
+           // "Find your favorites" page, hides the library while empty
+           if (isEmpty)
+             Positioned.fill(
++              key: const ValueKey('placeholder'),
+               child: ColoredBox(
+                 color: bg,
+                 child: Padding(
+@@ -138,6 +139,7 @@ class _LayerState extends State<_Layer> {
+             ),
+           // top bar: back arrow + grey rounded field
+           Positioned(
++            key: const ValueKey('searchBar'),
+             top: 0,
+             left: 0,
+             right: 0,
+diff --git a/lib/ui/widgets/list_widget.dart b/lib/ui/widgets/list_widget.dart
+index 39ac22d..c904bb6 100644
+--- a/lib/ui/widgets/list_widget.dart
++++ b/lib/ui/widgets/list_widget.dart
+@@ -1,3 +1,4 @@
++import '/ui/screens/Library/library_controller.dart';
+ import 'package:audio_service/audio_service.dart';
+ import 'package:flutter/material.dart';
+ import 'package:get/get.dart';
+@@ -96,6 +97,10 @@ class ListWidget extends StatelessWidget with RemoveSongFromPlaylistMixin {
+       itemBuilder: (context, index) => SongListTile(
+         song: items[index] as MediaItem,
+         onTap: () {
++          if (playlist != null && album == null && !isArtistSongs) {
++            Get.find<LibraryPlaylistsController>()
++                .markPlayed(playlist.playlistId);
++          }
+           isArtistSongs
+               // if song is from artist then play from artist
+               ? playerController.playPlayListSong(
 diff --git a/lib/ui/widgets/spotify_home_feed.dart b/lib/ui/widgets/spotify_home_feed.dart
 new file mode 100644
-index 0000000..ca53a30
+index 0000000..ae7f185
 --- /dev/null
 +++ b/lib/ui/widgets/spotify_home_feed.dart
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,263 @@
 +import 'package:cached_network_image/cached_network_image.dart';
 +import 'package:flutter/material.dart';
 +import 'package:get/get.dart';
@@ -1007,10 +1482,12 @@ index 0000000..ca53a30
 +      }
 +    case 'album':
 +      showSpotifyTracks(context, item.title, item.image,
-+          () => sp.albumTracks(id, item.image));
++          () => sp.albumTracks(id, item.image),
++          libraryId: 'SP:album:${item.uri}');
 +    default:
 +      showSpotifyTracks(
-+          context, item.title, item.image, () => sp.playlistTracks(id));
++          context, item.title, item.image, () => sp.playlistTracks(id),
++          libraryId: 'LIBSP_$id');
 +  }
 +}
 +
@@ -1178,3 +1655,45 @@ index 0000000..ca53a30
 +        ),
 +      ]);
 +}
+diff --git a/lib/ui/widgets/spotify_style.dart b/lib/ui/widgets/spotify_style.dart
+index a7a8b0c..0723a85 100644
+--- a/lib/ui/widgets/spotify_style.dart
++++ b/lib/ui/widgets/spotify_style.dart
+@@ -205,6 +205,30 @@ class LibEntry {
+   }
+ }
+ 
++/// What was played here comes first (newest on top), then everything in the
++/// order of the Spotify account, then the rest as it was.
++List<LibEntry> _sortLikeSpotify(List<LibEntry> list) {
++  libraryOrderRevision.value; // rebuild when it changes
++  final box = Hive.box('AppPrefs');
++  final played = (box.get('playlistLastPlayed') ?? {}) as Map;
++  final order = (box.get('spotifyOrder') ?? {}) as Map;
++  String id(LibEntry e) => e.kind == 'playlist'
++      ? (e.item as Playlist).playlistId
++      : e.kind == 'album'
++          ? (e.item as Album).browseId
++          : (e.item as Artist).browseId;
++  final indexed = list.asMap().entries.toList();
++  indexed.sort((a, b) {
++    final x = id(a.value), y = id(b.value);
++    final time = ((played[y] ?? 0) as int).compareTo((played[x] ?? 0) as int);
++    if (time != 0) return time;
++    final place = ((order[x] ?? 1000000) as int)
++        .compareTo((order[y] ?? 1000000) as int);
++    return place != 0 ? place : a.key.compareTo(b.key);
++  });
++  return [for (final e in indexed) e.value];
++}
++
+ /// Builds the combined, Spotify-like library list from the three controllers.
+ List<LibEntry> buildLibraryEntries() {
+   final pl = Get.find<LibraryPlaylistsController>();
+@@ -234,5 +258,5 @@ List<LibEntry> buildLibraryEntries() {
+   for (final a in ar.libraryArtists) {
+     out.add(LibEntry('artist', a.name, 'Artist', a));
+   }
+-  return out;
++  return _sortLikeSpotify(out);
+ }
