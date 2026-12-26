@@ -1,8 +1,13 @@
 diff --git a/lib/main.dart b/lib/main.dart
-index 885e8c3..7b56a17 100644
+index 885e8c3..678c2b0 100644
 --- a/lib/main.dart
 +++ b/lib/main.dart
-@@ -44,7 +44,7 @@ class MyApp extends StatelessWidget {
+@@ -1,3 +1,4 @@
++import '/ui/widgets/playlist_album_scroll_behaviour.dart';
+ import 'package:audio_service/audio_service.dart';
+ import 'package:flutter/material.dart';
+ import '/services/spotify_service.dart';
+@@ -44,7 +45,7 @@ class MyApp extends StatelessWidget {
      if (!GetPlatform.isDesktop) Get.put(AppLinksController());
      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
      return GetMaterialApp(
@@ -11,8 +16,20 @@ index 885e8c3..7b56a17 100644
          home: const Home(),
          debugShowCheckedModeBanner: false,
          translations: Languages(),
+@@ -63,7 +64,10 @@ class MyApp extends StatelessWidget {
+                   child: AnimatedTheme(
+                       duration: const Duration(milliseconds: 700),
+                       data: controller.themedata.value!,
+-                      child: child!),
++                      // No green glow when pulling past the top or bottom.
++                      child: ScrollConfiguration(
++                          behavior: PlaylistAlbumScrollBehaviour(),
++                          child: child!)),
+                 ),
+               ),
+               GestureDetector(
 diff --git a/lib/services/audio_handler.dart b/lib/services/audio_handler.dart
-index 7c8b7ac..09dfbe7 100644
+index 7c8b7ac..e88740a 100644
 --- a/lib/services/audio_handler.dart
 +++ b/lib/services/audio_handler.dart
 @@ -38,7 +38,7 @@ Future<AudioHandler> initAudioService() async {
@@ -24,6 +41,90 @@ index 7c8b7ac..09dfbe7 100644
        androidNotificationOngoing: true,
        androidStopForegroundOnPause: true,
      ),
+@@ -87,6 +87,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
+     _notifyAudioHandlerAboutPlaybackEvents();
+     _listenToPlaybackForNextSong();
+     _listenForSequenceStateChanges();
++    queue.listen((_) => _prefetchNext());
+     final appPrefsBox = Hive.box("appPrefs");
+     _player
+         .setSkipSilenceEnabled(appPrefsBox.get("skipSilenceEnabled") ?? false);
+@@ -486,6 +487,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
+         await _playList.add(_createAudioSource(currentSong));
+ 
+         isSongLoading = false;
++        _prefetchNext();
+         if (loudnessNormalizationEnabled && GetPlatform.isAndroid) {
+           _normalizeVolume(streamInfo.audio!.loudnessDb);
+         }
+@@ -774,6 +776,42 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
+     return super.stop();
+   }
+ 
++  /// Lookups in progress, so a tap reuses a prefetch already running.
++  final Map<String, Future<Map<String, dynamic>>> _pendingUrls = {};
++
++  Future<Map<String, dynamic>> _resolveOnce(String songId) =>
++      _pendingUrls[songId] ??= _resolveInIsolate(
++              songId, RootIsolateToken.instance)
++          .then((json) {
++        if (HMStreamingData.fromJson(json).playable) {
++          Hive.box("SongsUrlCache").put(songId, json);
++        }
++        return json;
++      }).whenComplete(() {
++        _pendingUrls.remove(songId);
++      });
++
++  /// Looks up the next two songs' links early so skipping starts quickly.
++  Future<void> _prefetchNext() async {
++    final q = queue.value;
++    if (currentIndex == null || q.isEmpty) return;
++    final upcoming = shuffleModeEnabled
++        ? shuffledQueue
++            .skip(currentShuffleIndex + 1)
++            .take(2)
++            .expand((id) => q.where((e) => e.id == id).take(1))
++            .toList()
++        : q.skip((currentIndex as int) + 1).take(2).toList();
++    for (final song in upcoming) {
++      if (Hive.box("SongDownloads").containsKey(song.id)) continue;
++      try {
++        await checkNGetUrl(song.id);
++      } catch (e) {
++        printERROR("Prefetch failed for ${song.id}: $e");
++      }
++    }
++  }
++
+ // Work around used [useNewInstanceOfExplode = false] to Fix Connection closed before full header was received issue
+   Future<HMStreamingData> checkNGetUrl(String songId,
+       {bool generateNewUrl = false, bool offlineReplacementUrl = false}) async {
+@@ -866,12 +904,7 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
+       }
+ 
+       if (streamInfo == null) {
+-        final token = RootIsolateToken.instance;
+-        final streamInfoJson =
+-            await Isolate.run(() => getStreamInfo(songId, token));
+-        print(streamInfoJson);
+-        streamInfo = HMStreamingData.fromJson(streamInfoJson);
+-        if (streamInfo.playable) songsUrlCacheBox.put(songId, streamInfoJson);
++        streamInfo = HMStreamingData.fromJson(await _resolveOnce(songId));
+       }
+ 
+       streamInfo.setQualityIndex(qualityIndex as int);
+@@ -880,6 +913,10 @@ class MyAudioHandler extends BaseAudioHandler with GetxServiceMixin {
+   }
+ }
+ 
++// Top level so the isolate does not capture the audio handler.
++Future<Map<String, dynamic>> _resolveInIsolate(String songId, dynamic token) =>
++    Isolate.run(() => getStreamInfo(songId, token));
++
+ class UrlError extends Error {
+   String message() => 'Unable to fetch url';
+ }
 diff --git a/lib/services/spotify_service.dart b/lib/services/spotify_service.dart
 index db8ba0e..2aa779f 100644
 --- a/lib/services/spotify_service.dart
@@ -374,6 +475,126 @@ index db8ba0e..2aa779f 100644
      if (Get.isRegistered<LibraryArtistsController>()) {
        final l = Get.find<LibraryArtistsController>().libraryArtists;
        l.removeWhere((e) => e.browseId == id);
+diff --git a/lib/services/stream_service.dart b/lib/services/stream_service.dart
+index 9cf11a3..0d282a2 100644
+--- a/lib/services/stream_service.dart
++++ b/lib/services/stream_service.dart
+@@ -22,12 +22,17 @@ class StreamProvider {
+       {required this.playable, this.audioFormats, this.statusMSG = ""});
+ 
+   static Future<StreamProvider> fetch(String videoId) async {
++    // YouTube sometimes refuses a lookup that works a moment later, so try
++    // up to three times before showing an error. The second try uses the
++    // library's default clients.
++    for (var attempt = 0;; attempt++) {
+     final yt = YoutubeExplode();
+-    
++
+     try {
+-      final res = await yt.videos.streamsClient.getManifest(videoId, ytClients: [
+-        YoutubeApiClient.visionos
+-      ]);
++      final res = attempt == 1
++          ? await yt.videos.streamsClient.getManifest(videoId)
++          : await yt.videos.streamsClient.getManifest(videoId,
++              ytClients: [YoutubeApiClient.visionos]);
+       final audio = res.audioOnly;
+       return StreamProvider(
+           playable: true,
+@@ -44,6 +49,10 @@ class StreamProvider {
+                   size: e.size.totalBytes))
+               .toList());
+     } catch (e) {
++      if (attempt < 2 && e is! VideoRequiresPurchaseException) {
++        await Future.delayed(const Duration(milliseconds: 500));
++        continue;
++      }
+       if (e is SocketException) {
+         return StreamProvider(
+           playable: false,
+@@ -76,6 +85,7 @@ class StreamProvider {
+         );
+       }
+     }
++    }
+   }
+ 
+ 
+diff --git a/lib/services/synced_lyrics_service.dart b/lib/services/synced_lyrics_service.dart
+index 1b31820..e6b208d 100644
+--- a/lib/services/synced_lyrics_service.dart
++++ b/lib/services/synced_lyrics_service.dart
+@@ -13,24 +13,55 @@ class SyncedLyricsService {
+     }
+ 
+     final dur = song.duration?.inSeconds ?? durInSec;
+-    final url =
+-        'https://lrclib.net/api/get?artist_name=${song.artist?.replaceAll(" ", "+")}&track_name=${song.title.replaceAll(" ", "+")}&album_name=${song.album?.replaceAll(" ", "+")}&duration=$dur';
++    // Drop "(Official Video)" and similar, which stop lyrics from matching.
++    final title = song.title
++        .replaceAll(
++            RegExp(
++                r'\s*[\(\[][^\)\]]*(official|video|audio|lyric|visuali|feat|ft\.)[^\)\]]*[\)\]]',
++                caseSensitive: false),
++            '')
++        .trim();
++    final artist = (song.artist ?? '').split(',').first.trim();
++    final query = {'artist_name': artist, 'track_name': title};
++    final dio = Dio();
++    Map? found;
+     try {
+-      final response = (await Dio().get(url)).data;
+-      if (response["syncedLyrics"] != null) {
+-        printINFO("Synced Available");
+-        final lyricsData = {
+-          "synced": response["syncedLyrics"],
+-          "plainLyrics": response["plainLyrics"]
+-        };
+-        await lyricsBox.put(song.id, lyricsData);
+-        return lyricsData;
+-      }
++      found = (await dio.get('https://lrclib.net/api/get', queryParameters: {
++        ...query,
++        if (song.album != null) 'album_name': song.album,
++        'duration': dur,
++      }))
++          .data;
+     } on DioException catch (e) {
+       printERROR(e.response);
+-    } finally {
+-      await lyricsBox.close();
+     }
+-    return null;
++    if (found?['syncedLyrics'] == null) {
++      try {
++        final list = (await dio.get('https://lrclib.net/api/search',
++                queryParameters: query))
++            .data as List;
++        for (final e in list) {
++          if (dur > 0 && (((e['duration'] ?? 0) as num) - dur).abs() > 3) {
++            continue;
++          }
++          if (e['syncedLyrics'] != null) {
++            found = e;
++            break;
++          }
++          if (found?['plainLyrics'] == null) found = e;
++        }
++      } on DioException catch (e) {
++        printERROR(e.response);
++      }
++    }
++    final synced = found?['syncedLyrics'];
++    final plain = found?['plainLyrics'];
++    if (synced == null && plain == null) return null;
++    final lyricsData = <String, dynamic>{
++      "synced": synced ?? "",
++      "plainLyrics": plain ?? ""
++    };
++    if (synced != null) await lyricsBox.put(song.id, lyricsData);
++    return lyricsData;
+   }
+ }
 diff --git a/lib/ui/navigator.dart b/lib/ui/navigator.dart
 index 3e1119d..7901eff 100644
 --- a/lib/ui/navigator.dart
@@ -396,6 +617,266 @@ index 3e1119d..7901eff 100644
                        ),
                    settings: settings,
                    customTransition: ContentFadeTransition(),
+diff --git a/lib/ui/player/album_color.dart b/lib/ui/player/album_color.dart
+index 056e02a..f5fb839 100644
+--- a/lib/ui/player/album_color.dart
++++ b/lib/ui/player/album_color.dart
+@@ -28,24 +28,47 @@ class AlbumColor extends GetxController {
+       color.value = cached;
+       return;
+     }
++    // Grey is used for black-and-white covers and when a cover fails to
++    // load, so the previous song's colour never stays behind.
++    const neutral = Color(0xFF777777);
++    void show(Color value) {
++      // Ignore stale results when the song changed while we were decoding.
++      if (_currentId == song.id) color.value = value;
++    }
++
+     try {
+       final uri = song.artUri;
+-      if (uri == null) return;
++      if (uri == null) return show(neutral);
+       final ImageProvider<Object> provider = uri.isScheme('file')
+           ? FileImage(File(uri.toFilePath())) as ImageProvider<Object>
+           : CachedNetworkImageProvider(uri.toString()) as ImageProvider<Object>;
++      // No filters: the default ones throw away many reds and skin tones.
+       final generator = await PaletteGenerator.fromImageProvider(
+           ResizeImage(provider, width: 120, height: 120),
+-          maximumColorCount: 12);
+-      final picked = generator.vibrantColor ??
+-          generator.dominantColor ??
+-          generator.darkVibrantColor ??
+-          generator.mutedColor ??
+-          generator.darkMutedColor;
+-      if (picked == null) return;
+-      _cache[song.id] = picked.color;
+-      // Ignore stale results when the song changed while we were decoding.
+-      if (_currentId == song.id) color.value = picked.color;
+-    } catch (_) {}
++          maximumColorCount: 16,
++          filters: const []);
++      final swatches = generator.paletteColors.toList()
++        ..sort((a, b) => b.population.compareTo(a.population));
++      if (swatches.isEmpty) return show(neutral);
++
++      bool colourful(PaletteColor p) {
++        final hsl = HSLColor.fromColor(p.color);
++        return hsl.saturation > 0.2 &&
++            hsl.lightness > 0.12 &&
++            hsl.lightness < 0.9;
++      }
++
++      // The most common real colour, as long as it covers enough of the art,
++      // not just a small bright detail.
++      final total = swatches.fold<int>(0, (n, p) => n + p.population);
++      final picked = swatches.firstWhere(
++          (p) => colourful(p) && p.population >= total * 0.08,
++          orElse: () => swatches.first);
++      final result = colourful(picked) ? picked.color : neutral;
++      _cache[song.id] = result;
++      show(result);
++    } catch (_) {
++      show(neutral);
++    }
+   }
+ }
+diff --git a/lib/ui/player/components/player_control.dart b/lib/ui/player/components/player_control.dart
+index 8c296d1..e76edf9 100644
+--- a/lib/ui/player/components/player_control.dart
++++ b/lib/ui/player/components/player_control.dart
+@@ -1,3 +1,4 @@
++import 'package:audio_service/audio_service.dart';
+ import 'package:audio_video_progress_bar/audio_video_progress_bar.dart';
+ import 'package:flutter/material.dart';
+ import 'package:get/get.dart';
+@@ -8,8 +9,17 @@ import 'package:widget_marquee/widget_marquee.dart';
+ import '/ui/player/components/animated_play_button.dart';
+ import '../../widgets/sleep_timer_bottom_sheet.dart';
+ import '../../widgets/spotify_style.dart';
++import '../../utils/song_links.dart';
+ import '../player_controller.dart';
+ 
++Widget _link(Future<void> Function(MediaItem) open, Widget child) =>
++    GestureDetector(
++        onTap: () {
++          final song = Get.find<PlayerController>().currentSong.value;
++          if (song != null) open(song);
++        },
++        child: child);
++
+ /// Spotify-style now-playing controls:
+ /// title / artist + saved check, thin progress bar with times underneath,
+ /// shuffle / previous / big white play / next / sleep timer, and a bottom row
+@@ -50,7 +60,7 @@ class PlayerControlWidget extends StatelessWidget {
+                     return Column(
+                       crossAxisAlignment: CrossAxisAlignment.start,
+                       children: [
+-                        Marquee(
++                        _link(openSongAlbum, Marquee(
+                           delay: const Duration(milliseconds: 300),
+                           duration: const Duration(seconds: 10),
+                           id: "${playerController.currentSong.value}_title",
+@@ -64,9 +74,9 @@ class PlayerControlWidget extends StatelessWidget {
+                                 fontWeight: FontWeight.w700,
+                                 color: Colors.white),
+                           ),
+-                        ),
++                        )),
+                         const SizedBox(height: 2),
+-                        Marquee(
++                        _link(openSongArtist, Marquee(
+                           delay: const Duration(milliseconds: 300),
+                           duration: const Duration(seconds: 10),
+                           id: "${playerController.currentSong.value}_subtitle",
+@@ -79,7 +89,7 @@ class PlayerControlWidget extends StatelessWidget {
+                             style: const TextStyle(
+                                 fontSize: 18, color: spGrey),
+                           ),
+-                        )
++                        ))
+                       ],
+                     );
+                   }),
+diff --git a/lib/ui/player/components/player_info_cards.dart b/lib/ui/player/components/player_info_cards.dart
+index 450b9c1..3c7ba85 100644
+--- a/lib/ui/player/components/player_info_cards.dart
++++ b/lib/ui/player/components/player_info_cards.dart
+@@ -2,6 +2,7 @@ import 'package:cached_network_image/cached_network_image.dart';
+ import 'package:flutter/material.dart';
+ import 'package:get/get.dart';
+ 
++import '../../../models/artist.dart';
+ import '../../../services/music_service.dart';
+ import '../../navigator.dart';
+ import '../../widgets/spotify_style.dart';
+@@ -115,6 +116,7 @@ class _ArtistPreviewCardState extends State<ArtistPreviewCard> {
+   final pc = Get.find<PlayerController>();
+   Worker? _worker;
+   String? _artistId;
++  String? _songId;
+   Map<String, dynamic>? _data;
+ 
+   @override
+@@ -130,35 +132,51 @@ class _ArtistPreviewCardState extends State<ArtistPreviewCard> {
+     super.dispose();
+   }
+ 
+-  String? _idOfCurrent() {
+-    final artists = pc.currentSong.value?.extras?['artists'];
++  Future<String?> _artistIdFor(dynamic song) async {
++    final artists = song.extras?['artists'];
+     if (artists is List) {
+       for (final a in artists) {
+         if (a is Map && a['id'] != null) return '${a['id']}';
+       }
+     }
++    // Some songs carry no artist id, so look the artist up by name.
++    final name = '${song.artist ?? ''}'.split(',').first.trim().toLowerCase();
++    if (name.isEmpty) return null;
++    final results = await Get.find<MusicServices>()
++        .search(name, filter: 'artists');
++    for (final group in results.values) {
++      if (group is! List) continue;
++      for (final a in group) {
++        if (a is Artist && a.name.toLowerCase() == name) return a.browseId;
++      }
++    }
+     return null;
+   }
+ 
+   Future<void> _load() async {
+-    final id = _idOfCurrent();
+-    if (id == _artistId && _data != null) return;
+-    _artistId = id;
+-    if (id == null) {
+-      if (mounted) setState(() => _data = null);
+-      return;
+-    }
+-    final cached = _cache[id];
+-    if (cached != null) {
+-      if (mounted) setState(() => _data = cached);
+-      return;
+-    }
++    final song = pc.currentSong.value;
++    if (song == null || (song.id == _songId && _data != null)) return;
++    _songId = song.id;
++    _artistId = null;
+     if (mounted) setState(() => _data = null);
+-    try {
+-      final d = await Get.find<MusicServices>().getArtist(id);
+-      _cache[id] = d;
+-      if (mounted && _artistId == id) setState(() => _data = d);
+-    } catch (_) {}
++    for (var attempt = 0; attempt < 3; attempt++) {
++      try {
++        final id = await _artistIdFor(song);
++        if (id == null || _songId != song.id) return;
++        final d = _cache[id] ?? await Get.find<MusicServices>().getArtist(id);
++        _cache[id] = d;
++        if (mounted && _songId == song.id) {
++          setState(() {
++            _artistId = id;
++            _data = d;
++          });
++        }
++        return;
++      } catch (_) {
++        await Future.delayed(Duration(seconds: 1 + attempt));
++        if (!mounted || _songId != song.id) return;
++      }
++    }
+   }
+ 
+   void _openArtist() {
+diff --git a/lib/ui/player/player_controller.dart b/lib/ui/player/player_controller.dart
+index 838c842..483c6f9 100644
+--- a/lib/ui/player/player_controller.dart
++++ b/lib/ui/player/player_controller.dart
+@@ -304,6 +304,7 @@ class PlayerController extends GetxController
+         _newSongFlag = true;
+         isCurrentSongBuffered.value = false;
+         currentSong.value = mediaItem;
++        lyrics.value = {"synced": "", "plainLyrics": ""};
+         currentSongIndex.value = currentQueue
+             .indexWhere((element) => element.id == currentSong.value!.id);
+         await _checkFav();
+@@ -311,7 +312,6 @@ class PlayerController extends GetxController
+         if (isRadioModeOn && (currentSong.value!.id == currentQueue.last.id)) {
+           await _addRadioContinuation(radioInitiatorItem!);
+         }
+-        lyrics.value = {"synced": "", "plainLyrics": ""};
+         showLyricsflag.value = false;
+         if (isDesktopLyricsDialogOpen) {
+           Navigator.pop(Get.context!);
+@@ -793,7 +793,8 @@ class PlayerController extends GetxController
+     isLyricsLoading.value = true;
+     final requestedId = song.id;
+     Map<String, dynamic> result = {"synced": "", "plainLyrics": "NA"};
+-    try {
++    for (var attempt = 0; attempt < 3; attempt++) {
++      try {
+       final Map<String, dynamic>? lyricsR =
+           await SyncedLyricsService.getSyncedLyrics(
+               song, progressBarStatus.value.total.inSeconds);
+@@ -805,11 +806,14 @@ class PlayerController extends GetxController
+         final relatedLyricsId = related['lyrics'];
+         if (relatedLyricsId != null) {
+           final lyrics_ = await _musicServices.getLyrics(relatedLyricsId);
+-          result = {"synced": "", "plainLyrics": lyrics_};
++          result = {"synced": "", "plainLyrics": lyrics_ ?? "NA"};
+         }
+       }
+-    } catch (e) {
+-      result = {"synced": "", "plainLyrics": "NA"};
++        break;
++      } catch (e) {
++        await Future.delayed(Duration(seconds: 1 + attempt));
++        if (currentSong.value?.id != requestedId) break;
++      }
+     }
+     // The song may have changed while we were loading.
+     if (currentSong.value?.id == requestedId) lyrics.value = result;
 diff --git a/lib/ui/screens/Album/album_header.dart b/lib/ui/screens/Album/album_header.dart
 index 1546b04..32319ee 100644
 --- a/lib/ui/screens/Album/album_header.dart
@@ -435,10 +916,10 @@ index 4d5b63f..902e168 100644
                                                albumController.songList),
 diff --git a/lib/ui/screens/Artists/spotify_artist_screen.dart b/lib/ui/screens/Artists/spotify_artist_screen.dart
 new file mode 100644
-index 0000000..1ce918a
+index 0000000..df628a9
 --- /dev/null
 +++ b/lib/ui/screens/Artists/spotify_artist_screen.dart
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,642 @@
 +import 'package:cached_network_image/cached_network_image.dart';
 +import 'package:flutter/material.dart';
 +import 'package:get/get.dart';
@@ -453,6 +934,8 @@ index 0000000..1ce918a
 +import '/ui/screens/Home/home_screen_controller.dart';
 +import '/ui/screens/Library/library_controller.dart';
 +import '../../navigator.dart';
++import '../../widgets/spotify_style.dart'
++    show spShufflePlay, toggleSpShufflePlay;
 +
 +const _green = Color(0xFF1ED760);
 +const _bg = Color(0xFF121212);
@@ -860,16 +1343,21 @@ index 0000000..1ce918a
 +            child: Row(children: [
 +              _followButton(),
 +              const Spacer(),
-+              IconButton(
-+                  icon: const Icon(Icons.shuffle, color: _green, size: 30),
-+                  onPressed: () => _play(top, 0, shuffle: true)),
++              // Same toggle as playlists: grey when off, green when on
++              Obx(() => IconButton(
++                  tooltip: "shuffle".tr,
++                  icon: Icon(Icons.shuffle,
++                      color: spShufflePlay.isTrue ? _green : Colors.grey,
++                      size: 30),
++                  onPressed: toggleSpShufflePlay)),
 +              const SizedBox(width: 8),
 +              IconButton.filled(
 +                  style: IconButton.styleFrom(
 +                      backgroundColor: _green, foregroundColor: Colors.black),
 +                  iconSize: 34,
 +                  icon: const Icon(Icons.play_arrow),
-+                  onPressed: () => _play(top, 0)),
++                  onPressed: () =>
++                      _play(top, 0, shuffle: spShufflePlay.value)),
 +            ]),
 +          ),
 +          if (top.isNotEmpty) ...[
@@ -880,7 +1368,7 @@ index 0000000..1ce918a
 +              _track(i),
 +            if (top.length > 5)
 +              Center(
-+                  child: OutlinedButton(
++                  child: OutlinedButton(style: OutlinedButton.styleFrom(foregroundColor: Colors.white, side: const BorderSide(color: Colors.white38)),
 +                      onPressed: () => setState(() => expanded = !expanded),
 +                      child: Text(expanded ? 'See less' : 'See more'))),
 +          ],
@@ -905,7 +1393,7 @@ index 0000000..1ce918a
 +                .take(3))
 +              _releaseRow(r),
 +            Center(
-+                child: OutlinedButton(
++                child: OutlinedButton(style: OutlinedButton.styleFrom(foregroundColor: Colors.white, side: const BorderSide(color: Colors.white38)),
 +                    onPressed: () => Navigator.of(context).push(MaterialPageRoute(
 +                            builder: (_) => _discography(albums, singles))),
 +                    child: const Text('See discography'))),
@@ -1346,6 +1834,102 @@ index 99f02d1..39bb4c2 100644
                            style: Theme.of(context).textTheme.titleLarge,
                          ),
                          Text(settingsController.currentVersion,
+diff --git a/lib/ui/utils/song_links.dart b/lib/ui/utils/song_links.dart
+new file mode 100644
+index 0000000..be76f7d
+--- /dev/null
++++ b/lib/ui/utils/song_links.dart
+@@ -0,0 +1,90 @@
++import 'package:audio_service/audio_service.dart';
++import 'package:flutter/material.dart';
++import 'package:get/get.dart';
++
++import '../../models/artist.dart';
++import '../../services/music_service.dart';
++import '../navigator.dart';
++import '../player/player_controller.dart';
++import '../widgets/snackbar.dart';
++
++String _artistName(MediaItem song) =>
++    (song.artist ?? '').split(',').first.trim().toLowerCase();
++
++/// Opens the album, EP or single that [song] belongs to.
++Future<void> openSongAlbum(MediaItem song, {bool closePlayer = true}) async {
++  String? id = song.extras?['album']?['id'];
++  id ??= await _search('${song.title} ${_artistName(song)}', 'songs', (item) {
++    if (item is MediaItem &&
++        item.title.toLowerCase() == song.title.toLowerCase() &&
++        _artistName(item) == _artistName(song)) {
++      return item.extras?['album']?['id'];
++    }
++    return null;
++  });
++  _open(ScreenNavigationSetup.albumScreen, id,
++      id == null ? null : (null, id), closePlayer);
++}
++
++/// Opens the page of the first artist of [song].
++Future<void> openSongArtist(MediaItem song, {bool closePlayer = true}) async {
++  String? id;
++  for (final a in (song.extras?['artists'] as List? ?? const [])) {
++    if (a is Map && a['id'] != null) {
++      id = '${a['id']}';
++      break;
++    }
++  }
++  final name = _artistName(song);
++  id ??= await _search(
++      name,
++      'artists',
++      (item) => item is Artist && item.name.toLowerCase() == name
++          ? item.browseId
++          : null);
++  _open(ScreenNavigationSetup.artistScreen, id, [true, id], closePlayer);
++}
++
++/// Some songs carry no album or artist id, so look it up.
++Future<String?> _search(
++    String query, String filter, String? Function(dynamic) pick) async {
++  try {
++    final results =
++        await Get.find<MusicServices>().search(query, filter: filter);
++    for (final group in results.values) {
++      if (group is! List) continue;
++      for (final item in group) {
++        final id = pick(item);
++        if (id != null) return id;
++      }
++    }
++  } catch (_) {}
++  return null;
++}
++
++void _open(String route, String? id, Object? args, bool closePlayer) {
++  if (id == null) {
++    final context = Get.context;
++    if (context != null && context.mounted) {
++      ScaffoldMessenger.of(context).showSnackBar(snackbar(
++          context, "Couldn't find that page",
++          size: SanckBarSize.MEDIUM));
++    }
++    return;
++  }
++  if (closePlayer) {
++    Get.find<PlayerController>().playerPanelController.close();
++  }
++  // Don't stack a second copy of the page that is already showing.
++  var showing = false;
++  Get.nestedKey(ScreenNavigationSetup.id)!.currentState!.popUntil((r) {
++    showing = r.settings.name == route && '${r.settings.arguments}'.contains(id);
++    return true;
++  });
++  if (!showing) {
++    Get.toNamed(route,
++        id: ScreenNavigationSetup.id,
++        arguments: args,
++        preventDuplicates: false);
++  }
++}
 diff --git a/lib/ui/widgets/library_search_overlay.dart b/lib/ui/widgets/library_search_overlay.dart
 index 59e21f0..c177c68 100644
 --- a/lib/ui/widgets/library_search_overlay.dart
@@ -1386,6 +1970,70 @@ index 39ac22d..c904bb6 100644
            isArtistSongs
                // if song is from artist then play from artist
                ? playerController.playPlayListSong(
+diff --git a/lib/ui/widgets/songinfo_bottom_sheet.dart b/lib/ui/widgets/songinfo_bottom_sheet.dart
+index 9608c6d..046a557 100644
+--- a/lib/ui/widgets/songinfo_bottom_sheet.dart
++++ b/lib/ui/widgets/songinfo_bottom_sheet.dart
+@@ -1,3 +1,4 @@
++import '../utils/song_links.dart';
+ import 'package:audio_service/audio_service.dart';
+ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
+@@ -150,25 +151,16 @@ class SongInfoBottomSheet extends StatelessWidget {
+                       Navigator.of(context).pop();
+                     },
+                   ),
+-            song.extras!['album'] != null
+-                ? ListTile(
+-                    visualDensity: const VisualDensity(vertical: -1),
+-                    leading: const Icon(Icons.album),
+-                    title: Text("goToAlbum".tr),
+-                    onTap: () {
+-                      Navigator.of(context).pop();
+-                      if (calledFromPlayer) {
+-                        playerController.playerPanelController.close();
+-                      }
+-                      if (calledFromQueue) {
+-                        playerController.playerPanelController.close();
+-                      }
+-                      Get.toNamed(ScreenNavigationSetup.albumScreen,
+-                          id: ScreenNavigationSetup.id,
+-                          arguments: (null, song.extras!['album']['id']));
+-                    },
+-                  )
+-                : const SizedBox.shrink(),
++            ListTile(
++              visualDensity: const VisualDensity(vertical: -1),
++              leading: const Icon(Icons.album),
++              title: Text("goToAlbum".tr),
++              onTap: () {
++                Navigator.of(context).pop();
++                openSongAlbum(song,
++                    closePlayer: calledFromPlayer || calledFromQueue);
++              },
++            ),
+             ...artistWidgetList(song, context),
+             (playlist != null &&
+                         !playlist!.isCloudPlaylist &&
+@@ -377,7 +369,17 @@ class SongInfoBottomSheet extends StatelessWidget {
+                   title: Text("${"viewArtist".tr} (${e['name']})"),
+                 ))
+             .toList()
+-        : [const SizedBox.shrink()];
++        : [
++            ListTile(
++              leading: const Icon(Icons.person),
++              title: Text("viewArtist".tr),
++              onTap: () {
++                Navigator.of(context).pop();
++                openSongArtist(song,
++                    closePlayer: calledFromPlayer || calledFromQueue);
++              },
++            )
++          ];
+   }
+ }
+ 
 diff --git a/lib/ui/widgets/spotify_home_feed.dart b/lib/ui/widgets/spotify_home_feed.dart
 new file mode 100644
 index 0000000..ae7f185
@@ -1656,10 +2304,22 @@ index 0000000..ae7f185
 +      ]);
 +}
 diff --git a/lib/ui/widgets/spotify_style.dart b/lib/ui/widgets/spotify_style.dart
-index a7a8b0c..0723a85 100644
+index a7a8b0c..9856b9b 100644
 --- a/lib/ui/widgets/spotify_style.dart
 +++ b/lib/ui/widgets/spotify_style.dart
-@@ -205,6 +205,30 @@ class LibEntry {
+@@ -34,7 +34,10 @@ Color spTint(Color? base, {double lightness = 0.28}) {
+   final hsl = HSLColor.fromColor(base ?? const Color(0xFF1E4D78));
+   return hsl
+       .withLightness(lightness)
+-      .withSaturation(hsl.saturation.clamp(0.35, 0.85).toDouble())
++      // Greys stay grey; boosting them would turn them reddish.
++      .withSaturation(hsl.saturation < 0.05
++          ? 0.0
++          : hsl.saturation.clamp(0.35, 0.85).toDouble())
+       .toColor();
+ }
+ 
+@@ -205,6 +208,30 @@ class LibEntry {
    }
  }
  
@@ -1690,7 +2350,7 @@ index a7a8b0c..0723a85 100644
  /// Builds the combined, Spotify-like library list from the three controllers.
  List<LibEntry> buildLibraryEntries() {
    final pl = Get.find<LibraryPlaylistsController>();
-@@ -234,5 +258,5 @@ List<LibEntry> buildLibraryEntries() {
+@@ -234,5 +261,5 @@ List<LibEntry> buildLibraryEntries() {
    for (final a in ar.libraryArtists) {
      out.add(LibEntry('artist', a.name, 'Artist', a));
    }
