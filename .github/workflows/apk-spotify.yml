@@ -5,6 +5,7 @@ on:
     paths:
       - 'spotify_login_full_ui (1).patch'
       - 'spotify-style-ui.patch'
+      - 'spotify-artist-profile.patch'
       - '.github/workflows/apk-spotify.yml'
 
 jobs:
@@ -18,6 +19,9 @@ jobs:
 
       - name: Apply Spotify-style UI patch
         run: git apply --3way --whitespace=nowarn "spotify-style-ui.patch"
+
+      - name: Apply artist profile patch
+        run: git apply --3way --whitespace=nowarn "spotify-artist-profile.patch"
 
       - uses: subosito/flutter-action@v2
         with:
@@ -36,5 +40,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: spotify-harmony-apk
+          name: sputify-apk
           path: build/app/outputs/flutter-apk/*.apk

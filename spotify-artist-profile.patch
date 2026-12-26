@@ -1,0 +1,1180 @@
+diff --git a/lib/main.dart b/lib/main.dart
+index 885e8c3..7b56a17 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -44,7 +44,7 @@ class MyApp extends StatelessWidget {
+     if (!GetPlatform.isDesktop) Get.put(AppLinksController());
+     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+     return GetMaterialApp(
+-        title: 'Harmony Music',
++        title: 'Sputify',
+         home: const Home(),
+         debugShowCheckedModeBanner: false,
+         translations: Languages(),
+diff --git a/lib/services/audio_handler.dart b/lib/services/audio_handler.dart
+index 7c8b7ac..09dfbe7 100644
+--- a/lib/services/audio_handler.dart
++++ b/lib/services/audio_handler.dart
+@@ -38,7 +38,7 @@ Future<AudioHandler> initAudioService() async {
+     config: const AudioServiceConfig(
+       androidNotificationIcon: 'mipmap/ic_launcher_monochrome',
+       androidNotificationChannelId: 'com.mycompany.myapp.audio',
+-      androidNotificationChannelName: 'Harmony Music Notification',
++      androidNotificationChannelName: 'Sputify Notification',
+       androidNotificationOngoing: true,
+       androidStopForegroundOnPause: true,
+     ),
+diff --git a/lib/services/spotify_service.dart b/lib/services/spotify_service.dart
+index db8ba0e..d68f555 100644
+--- a/lib/services/spotify_service.dart
++++ b/lib/services/spotify_service.dart
+@@ -6,7 +6,7 @@ import 'package:audio_service/audio_service.dart';
+ import 'package:flutter/material.dart' show ScaffoldMessenger;
+ import 'package:crypto/crypto.dart';
+ import 'package:dio/dio.dart';
+-import 'package:flutter_inappwebview/flutter_inappwebview.dart' show CookieManager;
++import 'package:flutter_inappwebview/flutter_inappwebview.dart' show CookieManager, WebUri;
+ import 'package:get/get.dart';
+ import 'package:hive/hive.dart';
+ 
+@@ -105,6 +105,14 @@ class SpotifyService extends GetxService {
+         '21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf',
+     'fetchLibraryTracks':
+         '087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240',
++    'queryArtistOverview':
++        'eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7',
++    'searchDesktop':
++        'db61238974d27839a136c9dc02bfdbe3fab7635f21cf85976ebff9a1ee281345',
++    'getAlbum':
++        '0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f',
++    'home':
++        '5fb7da7a03ee2776c0670856609cb85a189a3cecc36cc160b91cde79063b9cf1',
+   };
+ 
+   final _dio = Dio(BaseOptions(
+@@ -151,6 +159,7 @@ class SpotifyService extends GetxService {
+   /// again on the next launch (used by the manual Log out button); an expired
+   /// session leaves it false so the user is asked to log in again.
+   Future<void> logout({bool stayLoggedOut = false}) async {
++    _home = null;
+     _save({'spDc': '', 'skipped': stayLoggedOut});
+     _accessToken = null;
+     _tokenExpiry = 0;
+@@ -422,6 +431,153 @@ class SpotifyService extends GetxService {
+         },
+       );
+ 
++  // ------------------------------------------------------- artist profile --
++  bool _hashesRefreshed = false;
++
++  Future<void> _ensureHashes() async {
++    if (_hashesRefreshed) return;
++    await _refreshHashes();
++    _hashesRefreshed = true;
++  }
++
++  /// Spotify artist id for a library id or an artist name, or null.
++  Future<String?> findArtistId({String? browseId, String? name}) async {
++    const prefix = 'spotify:artist:';
++    if (browseId != null) {
++      final i = browseId.indexOf(prefix);
++      if (i >= 0) return browseId.substring(i + prefix.length);
++      // imported artists already swapped to their YouTube id
++      final meta = await Hive.openBox('SpotifyMeta');
++      for (final k in meta.keys) {
++        final key = '$k';
++        if (key.startsWith('artist:$prefix') && meta.get(k) == browseId) {
++          return key.split(':').last;
++        }
++      }
++    }
++    if (name == null || name.isEmpty) return null;
++    await _ensureHashes();
++    final r = await _gql('searchDesktop', {
++      'searchTerm': name,
++      'offset': 0,
++      'limit': 10,
++      'numberOfTopResults': 5,
++      'includeAudiobooks': false,
++      'includeArtistHasConcertsField': false,
++      'includePreReleases': false,
++      'includeLocalConcertsField': false,
++      'includeAuthors': false,
++    });
++    final items = r['data']?['searchV2']?['artists']?['items'] as List? ?? [];
++    // only an exact name match: showing another artist is worse than none
++    for (final it in items) {
++      final d = it['data'];
++      if ('${d?['profile']?['name']}'.toLowerCase() == name.toLowerCase()) {
++        return '${d['uri']}'.split(':').last;
++      }
++    }
++    return null;
++  }
++
++  Future<Map> artistOverview(String id) async {
++    await _ensureHashes();
++    final r = await _gql('queryArtistOverview', {
++      'uri': 'spotify:artist:$id',
++      'locale': '',
++      'includePrerelease': true,
++    });
++    final artist = r['data']?['artistUnion'];
++    if (artist is! Map || artist['profile'] == null) {
++      throw SpotifyException(500, 'Invalid artist response');
++    }
++    return artist;
++  }
++
++  /// Track maps of an overview's "Popular" list, with `playcount` added.
++  List<Map> topTracks(Map artist) {
++    final out = <Map>[];
++    for (final e
++        in (artist['discography']?['topTracks']?['items'] as List? ?? [])) {
++      final data = e['track'];
++      final t = _trackFrom(data);
++      if (t == null) continue;
++      t['playcount'] = int.tryParse('${data['playcount']}');
++      t['explicit'] = data['contentRating']?['label'] == 'EXPLICIT';
++      out.add(t);
++    }
++    return out;
++  }
++
++  Future<List<Map>> albumTracks(String id, String? cover) async {
++    await _ensureHashes();
++    final r = await _gql('getAlbum', {
++      'uri': 'spotify:album:$id',
++      'locale': '',
++      'offset': 0,
++      'limit': 100,
++    });
++    final album = r['data']?['albumUnion'];
++    final items = (album?['tracksV2'] ?? album?['tracks'])?['items'] as List?;
++    return [
++      for (final e in items ?? [])
++        if (_trackFrom(e['track']) case final Map t) {...t, 'cover': cover}
++    ];
++  }
++
++  Future<List<Map>> playlistTracks(String id) async {
++    await _ensureHashes();
++    return _playlistTracks(id);
++  }
++
++  /// Songs the player can use. They are matched to YouTube Music on play.
++  Future<List<MediaItem>> playableItems(List<Map> tracks) async {
++    final wanted =
++        tracks.where((t) => t['id'] != '' && t['local'] != true).toList();
++    final infoBox = await Hive.openBox('SpotifyTracks');
++    await infoBox.putAll({
++      for (final t in wanted)
++        '${t['id']}': {
++          'name': t['name'],
++          'artists': t['artists'],
++          'durationMs': t['durationMs'],
++        }
++    });
++    return wanted.map(_spotifyItem).toList();
++  }
++
++  // ------------------------------------------------------------ home feed --
++  Map? _home;
++  DateTime _homeAt = DateTime.fromMillisecondsSinceEpoch(0);
++
++  /// Spotify's own home feed, kept for 10 minutes.
++  Future<Map> homeFeed({bool force = false}) async {
++    if (!force &&
++        _home != null &&
++        DateTime.now().difference(_homeAt).inMinutes < 10) {
++      return _home!;
++    }
++    await _ensureHashes();
++    var spT = '';
++    try {
++      final cookie = await CookieManager.instance().getCookie(
++          url: WebUri('https://open.spotify.com'), name: 'sp_t');
++      spT = '${cookie?.value ?? ''}';
++    } catch (_) {}
++    // Etc/GMT zones have the opposite sign to the offset
++    final hours = DateTime.now().timeZoneOffset.inHours;
++    final r = await _gql('home', {
++      'timeZone': hours == 0 ? 'Etc/UTC' : 'Etc/GMT${hours > 0 ? -hours : '+${-hours}'}',
++      'sp_t': spT,
++      'facet': '',
++      'sectionItemsLimit': 10,
++      'homeEndUserIntegration': 'INTEGRATION_WEB_PLAYER',
++    });
++    final home = r['data']?['home'];
++    if (home is! Map) throw SpotifyException(500, 'Invalid home response');
++    _homeAt = DateTime.now();
++    return _home = home;
++  }
++
+   // --------------------------------------------------------------- import --
+   /// Text of the last finished sync (shown in a snackbar).
+   String lastSummary = 'Spotify sync done';
+diff --git a/lib/ui/navigator.dart b/lib/ui/navigator.dart
+index 3e1119d..7901eff 100644
+--- a/lib/ui/navigator.dart
++++ b/lib/ui/navigator.dart
+@@ -1,3 +1,4 @@
++import 'screens/Artists/spotify_artist_screen.dart';
+ import 'package:flutter/material.dart';
+ import 'package:get/get.dart';
+ import 'package:harmonymusic/models/album.dart';
+@@ -102,8 +103,10 @@ class ScreenNavigation extends StatelessWidget {
+               final args = settings.arguments as List;
+               final id = args[0] ? args[1] : (args[1] as Artist).browseId;
+               return GetPageRoute(
+-                  page: () => ArtistScreen(
+-                        key: Key(id),
++                  page: () => SpotifyArtistGate(
++                        key: Key('sp$id'),
++                        args: args,
++                        fallback: ArtistScreen(key: Key(id)),
+                       ),
+                   settings: settings,
+                   customTransition: ContentFadeTransition(),
+diff --git a/lib/ui/screens/Artists/spotify_artist_screen.dart b/lib/ui/screens/Artists/spotify_artist_screen.dart
+new file mode 100644
+index 0000000..108ee39
+--- /dev/null
++++ b/lib/ui/screens/Artists/spotify_artist_screen.dart
+@@ -0,0 +1,629 @@
++import 'package:cached_network_image/cached_network_image.dart';
++import 'package:flutter/material.dart';
++import 'package:get/get.dart';
++import 'package:hive/hive.dart';
++import 'package:share_plus/share_plus.dart';
++import 'package:url_launcher/url_launcher.dart';
++
++import '/models/artist.dart';
++import '/services/music_service.dart';
++import '/services/spotify_service.dart';
++import '/ui/player/player_controller.dart';
++import '/ui/screens/Home/home_screen_controller.dart';
++import '/ui/screens/Library/library_controller.dart';
++import '../../navigator.dart';
++
++const _green = Color(0xFF1ED760);
++const _bg = Color(0xFF121212);
++const _grey = Color(0xFFB3B3B3);
++
++/// Walks nested maps / lists, returning null on any missing step.
++dynamic _dig(dynamic v, List<Object> path) {
++  for (final p in path) {
++    if (v is Map) {
++      v = v[p];
++    } else if (v is List && p is int && p < v.length) {
++      v = v[p];
++    } else {
++      return null;
++    }
++  }
++  return v;
++}
++
++List _list(dynamic v, List<Object> path) {
++  final x = _dig(v, path);
++  return x is List ? x : const [];
++}
++
++/// Largest image of a `sources` list.
++String? _image(dynamic sources) {
++  if (sources is! List || sources.isEmpty) return null;
++  var best = sources.first;
++  for (final s in sources) {
++    if (((s['width'] ?? s['maxWidth'] ?? 0) as num) >
++        ((best['width'] ?? best['maxWidth'] ?? 0) as num)) {
++      best = s;
++    }
++  }
++  return best['url'] as String?;
++}
++
++String _count(int n) => '$n'.replaceAllMapped(
++    RegExp(r'(\d)(?=(\d{3})+$)'), (m) => '${m[1]},');
++
++String _short(int n) => n >= 1000000
++    ? '${(n / 1000000).toStringAsFixed(1)}M'
++    : n >= 1000
++        ? '${(n / 1000).toStringAsFixed(1)}K'
++        : '$n';
++
++String _plain(String html) => html
++    .replaceAll(RegExp(r'<[^>]*>'), '')
++    .replaceAll('&#x2F;', '/')
++    .replaceAll('&#x27;', "'")
++    .replaceAll('&#39;', "'")
++    .replaceAll('&quot;', '"')
++    .replaceAll('&amp;', '&');
++
++Widget _pic(String? url, double size, {bool circle = false}) {
++  final empty = Container(
++      width: size,
++      height: size,
++      color: const Color(0xFF282828),
++      child: const Icon(Icons.music_note, color: _grey));
++  final child = url == null
++      ? empty
++      : CachedNetworkImage(
++          imageUrl: url,
++          width: size,
++          height: size,
++          fit: BoxFit.cover,
++          errorWidget: (_, __, ___) => empty);
++  return circle
++      ? ClipOval(child: child)
++      : ClipRRect(borderRadius: BorderRadius.circular(6), child: child);
++}
++
++Widget _title(String text) => Padding(
++    padding: const EdgeInsets.fromLTRB(16, 28, 16, 12),
++    child: Text(text,
++        style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)));
++
++double get _playerSpace =>
++    Get.find<PlayerController>().playerPanelMinHeight.value + 24;
++
++Future<void> _play(List<Map> tracks, int index, {bool shuffle = false}) async {
++  if (tracks.isEmpty) return;
++  final items = await Get.find<SpotifyService>().playableItems(tracks);
++  if (items.isEmpty) return;
++  if (shuffle) items.shuffle();
++  // tracks without an id are dropped, so find the tapped one again
++  final i = shuffle
++      ? 0
++      : items.indexWhere((m) => m.id == 'SP:${tracks[index]['id']}');
++  await Get.find<PlayerController>().playPlayListSong(items, i < 0 ? 0 : i);
++}
++
++/// Shows the Spotify profile when logged in and the artist is found there,
++/// otherwise the normal (YouTube Music) artist screen.
++class SpotifyArtistGate extends StatefulWidget {
++  const SpotifyArtistGate(
++      {super.key, required this.args, required this.fallback});
++  final List args;
++  final Widget fallback;
++
++  @override
++  State<SpotifyArtistGate> createState() => _GateState();
++}
++
++class _GateState extends State<SpotifyArtistGate> {
++  late final Future<(String, Map)?> _future = _load();
++
++  Future<(String, Map)?> _load() async {
++    try {
++      if (!Get.isRegistered<SpotifyService>()) return null;
++      final sp = Get.find<SpotifyService>();
++      if (!sp.isLoggedIn.value) return null;
++      final isIdOnly = widget.args[0] as bool;
++      final browseId = isIdOnly
++          ? widget.args[1] as String
++          : (widget.args[1] as Artist).browseId;
++      var id = await sp.findArtistId(browseId: browseId);
++      if (id == null) {
++        final name = isIdOnly
++            ? (await Get.find<MusicServices>().getArtist(browseId))['name']
++                as String?
++            : (widget.args[1] as Artist).name;
++        id = await sp.findArtistId(name: name);
++      }
++      if (id == null) return null;
++      return (id, await sp.artistOverview(id));
++    } catch (e) {
++      debugPrint('Spotify artist profile failed: $e');
++      return null;
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) => FutureBuilder<(String, Map)?>(
++      future: _future,
++      builder: (context, snap) {
++        if (snap.connectionState != ConnectionState.done) {
++          return const Scaffold(
++              backgroundColor: _bg,
++              body: Center(child: CircularProgressIndicator(color: _green)));
++        }
++        final data = snap.data;
++        if (data == null) {
++          // the normal screen reads its arguments from here
++          Get.routing.args = widget.args;
++          return widget.fallback;
++        }
++        return Theme(
++            data: ThemeData.dark(useMaterial3: true),
++            child: SpotifyArtistScreen(id: data.$1, artist: data.$2));
++      });
++}
++
++class SpotifyArtistScreen extends StatefulWidget {
++  const SpotifyArtistScreen(
++      {super.key, required this.id, required this.artist});
++  final String id;
++  final Map artist;
++
++  @override
++  State<SpotifyArtistScreen> createState() => _ScreenState();
++}
++
++class _ScreenState extends State<SpotifyArtistScreen> {
++  late final a = widget.artist;
++  late final top = Get.find<SpotifyService>().topTracks(a);
++  bool expanded = false;
++  bool following = false;
++  String? _libraryKey;
++
++  String get name => '${_dig(a, ['profile', 'name']) ?? ''}';
++  String? get avatar =>
++      _image(_dig(a, ['visuals', 'avatarImage', 'sources']));
++  String? get header =>
++      _image(_dig(a, ['headerImage', 'data', 'sources'])) ??
++      _image(_dig(a, ['visuals', 'headerImage', 'sources'])) ??
++      avatar;
++  int? get listeners => _dig(a, ['stats', 'monthlyListeners']) as int?;
++  bool get verified =>
++      _dig(a, ['profile', 'verified']) == true ||
++      _dig(a, ['onPlatformReputationTrait', 'verification', 'isVerified']) ==
++          true;
++
++  List<Map> _releases(String group) => [
++        for (final e in _list(a, ['discography', group, 'items']))
++          if (_dig(e, ['releases', 'items', 0]) ?? e case final Map r) r
++      ];
++
++  @override
++  void initState() {
++    super.initState();
++    _checkFollowing();
++    WidgetsBinding.instance.addPostFrameCallback((_) => _updateNavBar());
++  }
++
++  void _updateNavBar() {
++    if (Get.isRegistered<HomeScreenController>()) {
++      Get.find<HomeScreenController>().whenHomeScreenOnTop();
++    }
++  }
++
++  @override
++  void dispose() {
++    WidgetsBinding.instance.addPostFrameCallback((_) => _updateNavBar());
++    super.dispose();
++  }
++
++  Future<void> _checkFollowing() async {
++    final key = 'SP:artist:spotify:artist:${widget.id}';
++    final meta = await Hive.openBox('SpotifyMeta');
++    final matched = meta.get('artist:spotify:artist:${widget.id}');
++    final box = await Hive.openBox('LibraryArtists');
++    _libraryKey =
++        matched != null && box.containsKey(matched) ? '$matched' : key;
++    final has = box.containsKey(_libraryKey);
++    await box.close();
++    if (mounted) setState(() => following = has);
++  }
++
++  /// Local library only; it does not follow on the Spotify account.
++  Future<void> _toggleFollow() async {
++    final key = _libraryKey;
++    if (key == null) return;
++    final box = await Hive.openBox('LibraryArtists');
++    if (following) {
++      await box.delete(key);
++    } else {
++      await box.put(
++          key,
++          Artist(browseId: key, name: name, thumbnailUrl: avatar ?? '')
++              .toJson());
++    }
++    await box.close();
++    if (Get.isRegistered<LibraryArtistsController>()) {
++      Get.find<LibraryArtistsController>().refreshLib();
++    }
++    if (mounted) setState(() => following = !following);
++  }
++
++  void _openRelease(Map r) {
++    final id = '${r['uri'] ?? 'spotify:album:${r['id']}'}'.split(':').last;
++    final cover = _image(_dig(r, ['coverArt', 'sources']));
++    showSpotifyTracks(context,'${r['name']}', cover,
++        () => Get.find<SpotifyService>().albumTracks(id, cover));
++  }
++
++  Widget _releaseRow(Map r, {String? label}) {
++    final type = '${r['type'] ?? ''}';
++    final kind = type == 'EP'
++        ? 'EP'
++        : type.isEmpty
++            ? ''
++            : type[0] + type.substring(1).toLowerCase();
++    return ListTile(
++      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
++      leading: _pic(_image(_dig(r, ['coverArt', 'sources'])), 56),
++      title: Text('${r['name']}'),
++      subtitle: Text(
++          [
++            if (label != null) label,
++            if (kind.isNotEmpty) kind,
++            if (_dig(r, ['date', 'year']) != null) '${r['date']['year']}',
++          ].join(' • '),
++          style: const TextStyle(color: _grey)),
++      onTap: () => _openRelease(r),
++    );
++  }
++
++  Widget _playlistCard(Map p) {
++    final image = _image(_dig(p, ['images', 'items', 0, 'sources']));
++    return GestureDetector(
++      onTap: () => showSpotifyTracks(context,
++          '${p['name']}',
++          image,
++          () => Get.find<SpotifyService>()
++              .playlistTracks('${p['uri']}'.split(':').last)),
++      child: Container(
++        width: 160,
++        margin: const EdgeInsets.only(left: 16),
++        child:
++            Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++          _pic(image, 160),
++          const SizedBox(height: 8),
++          Text('${p['name']}',
++              maxLines: 2, overflow: TextOverflow.ellipsis),
++        ]),
++      ),
++    );
++  }
++
++  Widget _track(int i) {
++    final t = top[i];
++    final plays = t['playcount'] as int?;
++    return ListTile(
++      leading: Row(mainAxisSize: MainAxisSize.min, children: [
++        SizedBox(width: 24, child: Text('${i + 1}')),
++        _pic(t['cover'] as String?, 48),
++      ]),
++      title: Text('${t['name']}',
++          maxLines: 1, overflow: TextOverflow.ellipsis),
++      subtitle: Row(children: [
++        if (t['explicit'] == true)
++          const Padding(
++              padding: EdgeInsets.only(right: 4),
++              child: Icon(Icons.explicit, size: 16, color: _grey)),
++        if (plays != null)
++          Text(_count(plays), style: const TextStyle(color: _grey)),
++      ]),
++      onTap: () => _play(top, i),
++    );
++  }
++
++  Widget _header() => SliverAppBar(
++        pinned: true,
++        expandedHeight: 340,
++        backgroundColor: const Color(0xFF3A2A28),
++        leading: BackButton(
++            onPressed: () => Get.nestedKey(ScreenNavigationSetup.id)!
++                .currentState!
++                .pop()),
++        actions: [
++          IconButton(
++              icon: const Icon(Icons.share),
++              onPressed: () => Share.share(
++                  'https://open.spotify.com/artist/${widget.id}'))
++        ],
++        flexibleSpace: LayoutBuilder(builder: (context, c) {
++          final collapsed = c.maxHeight <
++              kToolbarHeight + MediaQuery.of(context).padding.top + 40;
++          return FlexibleSpaceBar(
++            centerTitle: collapsed,
++            titlePadding: EdgeInsets.symmetric(
++                horizontal: collapsed ? 56 : 16, vertical: 14),
++            title: Column(
++              mainAxisSize: MainAxisSize.min,
++              crossAxisAlignment: collapsed
++                  ? CrossAxisAlignment.center
++                  : CrossAxisAlignment.start,
++              children: [
++                Text(name,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: TextStyle(
++                        fontSize: collapsed ? 17 : 28,
++                        fontWeight: FontWeight.w900)),
++                if (verified && !collapsed)
++                  const Row(mainAxisSize: MainAxisSize.min, children: [
++                    Icon(Icons.verified, size: 14, color: _green),
++                    SizedBox(width: 4),
++                    Text('Verified by Spotify', style: TextStyle(fontSize: 11)),
++                  ]),
++              ],
++            ),
++            background: Stack(fit: StackFit.expand, children: [
++              if (header != null)
++                CachedNetworkImage(imageUrl: header!, fit: BoxFit.cover),
++              const DecoratedBox(
++                  decoration: BoxDecoration(
++                      gradient: LinearGradient(
++                          begin: Alignment.center,
++                          end: Alignment.bottomCenter,
++                          colors: [Colors.transparent, Colors.black87]))),
++            ]),
++          );
++        }),
++      );
++
++  Widget _followButton() => OutlinedButton(
++      onPressed: _toggleFollow,
++      style: OutlinedButton.styleFrom(foregroundColor: Colors.white),
++      child: Text(following ? 'Following' : 'Follow'));
++
++  @override
++  Widget build(BuildContext context) {
++    final latest = _dig(a, ['discography', 'latest']);
++    final popular = _releases('popularReleasesAlbums');
++    final albums = _releases('albums');
++    final singles = _releases('singles');
++    final featuring = [
++      for (final e in _list(a, ['relatedContent', 'featuringV2', 'items']))
++        if (e['data'] case final Map p when p['uri'] != null) p
++    ];
++    final related = _list(a, ['relatedContent', 'relatedArtists', 'items']);
++    final bio = _plain('${_dig(a, ['profile', 'biography', 'text']) ?? ''}');
++    final links = _list(a, ['profile', 'externalLinks', 'items']);
++    final pick = _dig(a, ['profile', 'pinnedItem']);
++    final aboutImage =
++        _image(_dig(a, ['visuals', 'gallery', 'items', 0, 'sources'])) ??
++            avatar;
++
++    return Scaffold(
++      backgroundColor: _bg,
++      body: CustomScrollView(slivers: [
++        _header(),
++        SliverList(
++            delegate: SliverChildListDelegate([
++          if (listeners != null)
++            Padding(
++                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
++                child: Text('${_short(listeners!)} monthly listeners',
++                    style: const TextStyle(color: _grey))),
++          Padding(
++            padding: const EdgeInsets.symmetric(horizontal: 16),
++            child: Row(children: [
++              _followButton(),
++              const Spacer(),
++              IconButton(
++                  icon: const Icon(Icons.shuffle, color: _green, size: 30),
++                  onPressed: () => _play(top, 0, shuffle: true)),
++              const SizedBox(width: 8),
++              IconButton.filled(
++                  style: IconButton.styleFrom(
++                      backgroundColor: _green, foregroundColor: Colors.black),
++                  iconSize: 34,
++                  icon: const Icon(Icons.play_arrow),
++                  onPressed: () => _play(top, 0)),
++            ]),
++          ),
++          if (top.isNotEmpty) ...[
++            _title('Popular'),
++            for (var i = 0;
++                i < (expanded || top.length < 5 ? top.length : 5);
++                i++)
++              _track(i),
++            if (top.length > 5)
++              Center(
++                  child: OutlinedButton(
++                      onPressed: () => setState(() => expanded = !expanded),
++                      child: Text(expanded ? 'See less' : 'See more'))),
++          ],
++          if (pick is Map && pick['title'] != null) ...[
++            _title('Artist Pick'),
++            ListTile(
++              leading: _pic(
++                  _image(_dig(pick, ['thumbnailImage', 'data', 'sources'])) ??
++                      _image(_dig(
++                          pick, ['itemV2', 'data', 'coverArt', 'sources'])),
++                  56),
++              title: Text('${pick['title']}'),
++              subtitle: Text('${pick['subtitle'] ?? pick['comment'] ?? ''}',
++                  style: const TextStyle(color: _grey)),
++            ),
++          ],
++          if (popular.isNotEmpty || latest != null) ...[
++            _title('Popular releases'),
++            if (latest is Map) _releaseRow(latest, label: 'Latest release'),
++            for (final r in popular
++                .where((r) => r['uri'] != _dig(latest, ['uri']))
++                .take(3))
++              _releaseRow(r),
++            Center(
++                child: OutlinedButton(
++                    onPressed: () => Navigator.of(context).push(MaterialPageRoute(
++                            builder: (_) => _discography(albums, singles))),
++                    child: const Text('See discography'))),
++          ],
++          if (featuring.isNotEmpty) ...[
++            _title('Featuring $name'),
++            SizedBox(
++                height: 215,
++                child: ListView(
++                    scrollDirection: Axis.horizontal,
++                    children: featuring.map(_playlistCard).toList())),
++          ],
++          _title('About'),
++          Card(
++            margin: const EdgeInsets.symmetric(horizontal: 16),
++            clipBehavior: Clip.antiAlias,
++            child: Column(
++                crossAxisAlignment: CrossAxisAlignment.stretch,
++                children: [
++                  if (aboutImage != null)
++                    CachedNetworkImage(
++                        imageUrl: aboutImage, height: 260, fit: BoxFit.cover),
++                  ListTile(
++                    title: Text(name,
++                        style: const TextStyle(fontWeight: FontWeight.bold)),
++                    subtitle: listeners == null
++                        ? null
++                        : Text('${_count(listeners!)} monthly listeners'),
++                    trailing: _followButton(),
++                  ),
++                  if (bio.isNotEmpty)
++                    Padding(
++                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
++                        child: SelectableText(bio,
++                            style: const TextStyle(color: _grey))),
++                  for (final l in links)
++                    ListTile(
++                      dense: true,
++                      leading: const Icon(Icons.link),
++                      title: Text('${l['name']}'),
++                      onTap: () {
++                        final uri = Uri.tryParse('${l['url']}');
++                        if (uri != null &&
++                            (uri.scheme == 'https' || uri.scheme == 'http')) {
++                          launchUrl(uri, mode: LaunchMode.externalApplication);
++                        }
++                      },
++                    ),
++                ]),
++          ),
++          if (related.isNotEmpty) ...[
++            _title('Fans also like'),
++            SizedBox(
++              height: 150,
++              child: ListView(scrollDirection: Axis.horizontal, children: [
++                for (final r in related)
++                  GestureDetector(
++                    onTap: () => Get.toNamed(ScreenNavigationSetup.artistScreen,
++                        id: ScreenNavigationSetup.id,
++                        preventDuplicates: false,
++                        arguments: [
++                          false,
++                          Artist(
++                              browseId: 'SP:artist:spotify:artist:${r['id']}',
++                              name: '${_dig(r, ['profile', 'name'])}',
++                              thumbnailUrl: _image(_dig(r,
++                                      ['visuals', 'avatarImage', 'sources'])) ??
++                                  '')
++                        ]),
++                    child: Container(
++                      width: 110,
++                      margin: const EdgeInsets.only(left: 16),
++                      child: Column(children: [
++                        _pic(
++                            _image(_dig(
++                                r, ['visuals', 'avatarImage', 'sources'])),
++                            110,
++                            circle: true),
++                        const SizedBox(height: 8),
++                        Text('${_dig(r, ['profile', 'name'])}',
++                            maxLines: 1, overflow: TextOverflow.ellipsis),
++                      ]),
++                    ),
++                  ),
++              ]),
++            ),
++          ],
++          Obx(() => SizedBox(height: _playerSpace)),
++        ])),
++      ]),
++    );
++  }
++
++  Widget _discography(List<Map> albums, List<Map> singles) => Theme(
++        data: ThemeData.dark(useMaterial3: true),
++        child: DefaultTabController(
++          length: 2,
++          child: Scaffold(
++            backgroundColor: _bg,
++            appBar: AppBar(
++                title: const Text('Releases'),
++                bottom: const TabBar(tabs: [
++                  Tab(text: 'Albums'),
++                  Tab(text: 'Singles and EPs')
++                ])),
++            body: Builder(
++                builder: (context) => TabBarView(children: [
++                      for (final list in [albums, singles])
++                        ListView(children: [
++                          for (final r in list) _releaseRow(r),
++                        ]),
++                    ])),
++          ),
++        ),
++      );
++}
++
++/// Bottom sheet with the songs of an album or playlist.
++void showSpotifyTracks(BuildContext context, String title, String? cover,
++    Future<List<Map>> Function() load) {
++  final future = load();
++  showModalBottomSheet(
++      context: context,
++      useRootNavigator: true,
++      isScrollControlled: true,
++      backgroundColor: _bg,
++      builder: (_) => Theme(
++            data: ThemeData.dark(useMaterial3: true),
++            child: FractionallySizedBox(
++              heightFactor: .85,
++              child: FutureBuilder<List<Map>>(
++                  future: future,
++                  builder: (context, snap) {
++                    if (snap.hasError) {
++                      return Center(
++                          child: Text('Could not load: ${snap.error}'));
++                    }
++                    final tracks = snap.data;
++                    if (tracks == null) {
++                      return const Center(
++                          child: CircularProgressIndicator(color: _green));
++                    }
++                    return ListView(children: [
++                      const SizedBox(height: 16),
++                      Center(child: _pic(cover, 180)),
++                      _title(title),
++                      for (var i = 0; i < tracks.length; i++)
++                        ListTile(
++                          title: Text('${tracks[i]['name']}'),
++                          subtitle: Text(
++                              (tracks[i]['artists'] as List).join(', '),
++                              style: const TextStyle(color: _grey)),
++                          onTap: () {
++                            Navigator.of(context).pop();
++                            _play(tracks, i);
++                          },
++                        ),
++                    ]);
++                  }),
++            ),
++          ));
++}
+diff --git a/lib/ui/screens/Home/home_screen.dart b/lib/ui/screens/Home/home_screen.dart
+index 4f8d937..0b2290f 100644
+--- a/lib/ui/screens/Home/home_screen.dart
++++ b/lib/ui/screens/Home/home_screen.dart
+@@ -17,6 +17,7 @@ import '../../widgets/quickpickswidget.dart';
+ import '../../widgets/shimmer_widgets/home_shimmer.dart';
+ import 'home_screen_controller.dart';
+ import '../../widgets/spotify_home_header.dart';
++import '../../widgets/spotify_home_feed.dart';
+ import '../Settings/settings_screen.dart';
+ 
+ class HomeScreen extends StatelessWidget {
+@@ -142,8 +143,12 @@ class Body extends StatelessWidget {
+               child: ListView(
+                 padding: EdgeInsets.only(bottom: 200, top: topPadding),
+                 children: const [
+-                  SpotifyHomeHeader(),
+-                  SpotifyHomeShelves(),
++                  SpotifyHomeFeed(
++                    fallback: Column(children: [
++                      SpotifyHomeHeader(),
++                      SpotifyHomeShelves(),
++                    ]),
++                  ),
+                 ],
+               ),
+             ),
+diff --git a/lib/ui/screens/Settings/settings_screen.dart b/lib/ui/screens/Settings/settings_screen.dart
+index 99f02d1..39bb4c2 100644
+--- a/lib/ui/screens/Settings/settings_screen.dart
++++ b/lib/ui/screens/Settings/settings_screen.dart
+@@ -736,7 +736,7 @@ class SettingsScreen extends StatelessWidget {
+                     child: Column(
+                       children: [
+                         Text(
+-                          "Harmony Music",
++                          "Sputify",
+                           style: Theme.of(context).textTheme.titleLarge,
+                         ),
+                         Text(settingsController.currentVersion,
+diff --git a/lib/ui/widgets/spotify_home_feed.dart b/lib/ui/widgets/spotify_home_feed.dart
+new file mode 100644
+index 0000000..ca53a30
+--- /dev/null
++++ b/lib/ui/widgets/spotify_home_feed.dart
+@@ -0,0 +1,261 @@
++import 'package:cached_network_image/cached_network_image.dart';
++import 'package:flutter/material.dart';
++import 'package:get/get.dart';
++
++import '/models/artist.dart';
++import '/services/spotify_service.dart';
++import '../navigator.dart';
++import '../screens/Artists/spotify_artist_screen.dart';
++import '../screens/Library/library_controller.dart';
++import 'spotify_style.dart';
++
++/// One card of the Spotify home feed.
++class _Item {
++  _Item(this.type, this.uri, this.title, this.subtitle, this.image);
++  final String type; // playlist | album | artist | liked
++  final String uri;
++  final String title;
++  final String subtitle;
++  final String? image;
++}
++
++String? _url(dynamic sources) => sources is List && sources.isNotEmpty
++    ? sources.first['url'] as String?
++    : null;
++
++String _text(dynamic label) => label is Map
++    ? '${label['transformedLabel'] ?? label['text'] ?? ''}'
++    : '';
++
++/// Unknown kinds (podcasts, audiobooks...) give null and are left out.
++_Item? _parse(dynamic entry) {
++  final d = entry?['content']?['data'];
++  if (d is! Map) return null;
++  final uri = '${d['uri'] ?? entry['uri'] ?? ''}';
++  switch (d['__typename']) {
++    case 'Playlist':
++      return _Item(
++          'playlist',
++          uri,
++          '${d['name']}',
++          '${d['description'] ?? ''}'.replaceAll(RegExp(r'<[^>]*>'), ''),
++          _url((d['images']?['items'] as List?)?.isNotEmpty == true
++              ? d['images']['items'][0]['sources']
++              : null));
++    case 'Album':
++      return _Item(
++          'album',
++          uri,
++          '${d['name']}',
++          [
++            for (final a in (d['artists']?['items'] as List? ?? []))
++              '${a['profile']?['name']}'
++          ].join(', '),
++          _url(d['coverArt']?['sources']));
++    case 'Artist':
++      return _Item('artist', uri, '${d['profile']?['name']}', 'Artist',
++          _url(d['visuals']?['avatarImage']?['sources']));
++    case 'PseudoPlaylist':
++      if (!uri.endsWith(':collection')) return null;
++      return _Item('liked', uri, '${d['name'] ?? 'Liked Songs'}', 'Playlist',
++          _url(d['image']?['sources']));
++  }
++  return null;
++}
++
++void _open(BuildContext context, _Item item) {
++  final id = item.uri.split(':').last;
++  final sp = Get.find<SpotifyService>();
++  switch (item.type) {
++    case 'artist':
++      Get.toNamed(ScreenNavigationSetup.artistScreen,
++          id: ScreenNavigationSetup.id,
++          arguments: [
++            false,
++            Artist(
++                browseId: 'SP:artist:${item.uri}',
++                name: item.title,
++                thumbnailUrl: item.image ?? '')
++          ]);
++    case 'liked':
++      final liked = Get.find<LibraryPlaylistsController>()
++          .libraryPlaylists
++          .firstWhereOrNull((p) => p.playlistId == 'LIBSP_liked');
++      if (liked != null) {
++        Get.toNamed(ScreenNavigationSetup.playlistScreen,
++            id: ScreenNavigationSetup.id,
++            arguments: [liked, liked.playlistId]);
++      }
++    case 'album':
++      showSpotifyTracks(context, item.title, item.image,
++          () => sp.albumTracks(id, item.image));
++    default:
++      showSpotifyTracks(
++          context, item.title, item.image, () => sp.playlistTracks(id));
++  }
++}
++
++Widget _cover(_Item item, double size) {
++  final empty = Container(
++      width: size,
++      height: size,
++      color: spSurface,
++      child: Icon(item.type == 'liked' ? Icons.favorite : Icons.music_note));
++  final image = item.image == null
++      ? empty
++      : CachedNetworkImage(
++          imageUrl: item.image!,
++          width: size,
++          height: size,
++          fit: BoxFit.cover,
++          errorWidget: (_, __, ___) => empty);
++  return item.type == 'artist'
++      ? ClipOval(child: image)
++      : ClipRRect(borderRadius: BorderRadius.circular(6), child: image);
++}
++
++/// Shows the content of the Spotify home page. [fallback] (the home built
++/// from the library) is shown when logged out or when Spotify fails.
++class SpotifyHomeFeed extends StatelessWidget {
++  const SpotifyHomeFeed({super.key, required this.fallback});
++  final Widget fallback;
++
++  @override
++  Widget build(BuildContext context) {
++    if (!Get.isRegistered<SpotifyService>()) return fallback;
++    final sp = Get.find<SpotifyService>();
++    return Obx(
++        () => sp.isLoggedIn.value ? _Feed(fallback: fallback) : fallback);
++  }
++}
++
++class _Feed extends StatefulWidget {
++  const _Feed({required this.fallback});
++  final Widget fallback;
++
++  @override
++  State<_Feed> createState() => _FeedState();
++}
++
++class _FeedState extends State<_Feed> {
++  late Future<Map> _future = Get.find<SpotifyService>().homeFeed();
++
++  @override
++  Widget build(BuildContext context) => FutureBuilder<Map>(
++      future: _future,
++      builder: (context, snap) {
++        if (snap.hasError) {
++          debugPrint('Spotify home failed: ${snap.error}');
++          return widget.fallback;
++        }
++        final home = snap.data;
++        if (home == null) {
++          return const Padding(
++              padding: EdgeInsets.only(top: 80),
++              child: Center(child: CircularProgressIndicator(color: spGreen)));
++        }
++        final sections =
++            home['sectionContainer']?['sections']?['items'] as List? ?? [];
++        final children = <Widget>[];
++        for (final s in sections) {
++          final items = [
++            for (final e in (s['sectionItems']?['items'] as List? ?? []))
++              if (_parse(e) case final _Item i) i
++          ];
++          if (items.isEmpty) continue;
++          final title = _text(s['data']?['title']);
++          // the untitled first section is the grid of shortcuts
++          children.add(title.isEmpty ? _grid(items) : _row(title, items));
++        }
++        if (children.isEmpty) return widget.fallback;
++        return Column(
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Row(children: [
++                const SpAvatar(size: 36),
++                const SizedBox(width: 12),
++                Expanded(
++                    child: Text(_text(home['greeting']),
++                        style: const TextStyle(
++                            fontSize: 22, fontWeight: FontWeight.w800))),
++                IconButton(
++                    tooltip: 'Refresh',
++                    icon: const Icon(Icons.refresh),
++                    onPressed: () => setState(() {
++                          _future = Get.find<SpotifyService>()
++                              .homeFeed(force: true);
++                        })),
++              ]),
++              const SizedBox(height: 12),
++              ...children,
++            ]);
++      });
++
++  Widget _grid(List<_Item> items) => GridView.builder(
++        shrinkWrap: true,
++        physics: const NeverScrollableScrollPhysics(),
++        padding: const EdgeInsets.only(right: 16),
++        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
++            crossAxisCount: 2,
++            mainAxisSpacing: 8,
++            crossAxisSpacing: 8,
++            mainAxisExtent: 56),
++        itemCount: items.length > 8 ? 8 : items.length,
++        itemBuilder: (context, i) => InkWell(
++          onTap: () => _open(context, items[i]),
++          child: Container(
++            decoration: BoxDecoration(
++                color: spSurface, borderRadius: BorderRadius.circular(6)),
++            clipBehavior: Clip.antiAlias,
++            child: Row(children: [
++              _cover(items[i], 56),
++              const SizedBox(width: 10),
++              Expanded(
++                  child: Text(items[i].title,
++                      maxLines: 2,
++                      overflow: TextOverflow.ellipsis,
++                      style: const TextStyle(
++                          fontSize: 13, fontWeight: FontWeight.w700))),
++            ]),
++          ),
++        ),
++      );
++
++  Widget _row(String title, List<_Item> items) =>
++      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++        Padding(
++            padding: const EdgeInsets.only(top: 24, bottom: 12),
++            child: Text(title,
++                style: const TextStyle(
++                    fontSize: 22, fontWeight: FontWeight.w800))),
++        SizedBox(
++          height: 220,
++          child: ListView.builder(
++            scrollDirection: Axis.horizontal,
++            itemCount: items.length,
++            itemBuilder: (context, i) => GestureDetector(
++              onTap: () => _open(context, items[i]),
++              child: Container(
++                width: 150,
++                margin: const EdgeInsets.only(right: 16),
++                child: Column(
++                    crossAxisAlignment: CrossAxisAlignment.start,
++                    children: [
++                      _cover(items[i], 150),
++                      const SizedBox(height: 8),
++                      Text(items[i].title,
++                          maxLines: 1,
++                          overflow: TextOverflow.ellipsis,
++                          style: const TextStyle(fontWeight: FontWeight.w700)),
++                      Text(items[i].subtitle,
++                          maxLines: 2,
++                          overflow: TextOverflow.ellipsis,
++                          style: const TextStyle(
++                              fontSize: 12, color: Colors.grey)),
++                    ]),
++              ),
++            ),
++          ),
++        ),
++      ]);
++}
